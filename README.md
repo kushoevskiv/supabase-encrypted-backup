@@ -11,6 +11,8 @@ Useful if you are on the Supabase free plan, or if you built your app with Lovab
 
 The result is encrypted with AES256 and kept for 90 days as a GitHub Actions artifact.
 
+**Not included:** files in Supabase **Storage** (uploaded images, documents). `pg_dump` only copies the database. If your app stores user files, back those up separately.
+
 ## Setup
 
 1. Create a **private** GitHub repository (or use your app's repo if it is private).
