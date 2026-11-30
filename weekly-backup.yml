@@ -1,0 +1,55 @@
+# Weekly encrypted Supabase backup with GitHub Actions.
+# Copy this file to .github/workflows/weekly-backup.yml in a PRIVATE repository.
+#
+# Required secrets (Settings -> Secrets and variables -> Actions):
+#   SUPABASE_DB_URL     Supabase -> Connect -> "Session pooler" connection string (with password)
+#   BACKUP_PASSPHRASE   a long random password. Store it somewhere safe: without it the backup can't be opened.
+#
+# Change PG_MAJOR if your Supabase project runs a different Postgres version
+# (Supabase -> Project Settings -> Infrastructure).
+name: weekly-backup
+on:
+  schedule:
+    - cron: '0 1 * * 0'   # every Sunday 01:00 UTC
+  workflow_dispatch:       # run it by hand from the Actions tab
+permissions:
+  contents: read
+env:
+  PG_MAJOR: '17'
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install PostgreSQL client (must match the server version)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common gnupg
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-$PG_MAJOR
+      - name: Dump and encrypt
+        env:
+          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$DB_URL" && test -n "$PASS"
+          D=$(date -u +%F)
+          PGDUMP=/usr/lib/postgresql/$PG_MAJOR/bin/pg_dump
+          mkdir backup
+          # your tables
+          $PGDUMP "$DB_URL" -Fc --no-owner --no-privileges -n public -f backup/public.dump
+          # your users (Supabase manages the auth schema, so data only)
+          $PGDUMP "$DB_URL" -Fc --no-owner --no-privileges --data-only \
+            -t auth.users -t auth.identities -f backup/auth.dump
+          ls -la backup
+          tar cf - backup | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase "$PASS" --symmetric --cipher-algo AES256 -o "backup-$D.tar.gpg"
+          echo "D=$D" >> "$GITHUB_ENV"
+      - name: Store for 90 days
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-${{ env.D }}
+          path: backup-*.tar.gpg
+          retention-days: 90
+          if-no-files-found: error
