@@ -14,17 +14,17 @@ The result is encrypted with AES256 and kept for 90 days as a GitHub Actions art
 
 ## Restore test on every run
 
-After the backup is uploaded, the job restores it into a throwaway Postgres container and compares the row count of every table with the backup. The result shows up on the run's Summary page:
+After the backup is uploaded, the job restores it into a throwaway Postgres container and compares the row count of every table with the backup. The result shows up on the run's Summary page. This is a real run from my own app ([tastebox](https://www.tastebox.com.tr)); yours will list your own tables:
 
-```
-| table            | rows in backup | rows after restore |
-| auth.users       | 6              | 6                  |
-| public.profiles  | 6              | 6                  |
-| public.user_films| 562            | 562                |
-...
-RLS tables: 16, policies: 23, functions: 10, triggers: 5
+| table | rows in backup | rows after restore |
+|---|---|---|
+| auth.users | 6 | 6 |
+| public.profiles | 6 | 6 |
+| public.user_films | 562 | 562 |
+| ... | | |
+
+RLS tables: 16, policies: 23, functions: 10, triggers: 5<br>
 OK: every table restored with the same row count.
-```
 
 If anything doesn't come back, the job turns red. The test runs after the upload, so a failing test never costs you the backup itself. The restore follows the order that avoids the usual traps: table definitions first, then users, then your data, and keys, triggers and policies last, so a signup trigger can't fire during the restore and create duplicate rows.
 
