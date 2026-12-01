@@ -1,4 +1,4 @@
-# Weekly encrypted Supabase backup with GitHub Actions.
+# Weekly encrypted Supabase backup with GitHub Actions, plus an automatic restore test.
 # Copy this file to .github/workflows/weekly-backup.yml in a PRIVATE repository.
 #
 # Required secrets (Settings -> Secrets and variables -> Actions):
@@ -6,7 +6,8 @@
 #   BACKUP_PASSPHRASE   a long random password. Store it somewhere safe: without it the backup can't be opened.
 #
 # Change PG_MAJOR if your Supabase project runs a different Postgres version
-# (Supabase -> Project Settings -> Infrastructure).
+# (Supabase -> Project Settings -> Infrastructure), and change the number in the
+# restore-test image below to match.
 name: weekly-backup
 on:
   schedule:
@@ -19,7 +20,17 @@ env:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    services:
+      # An empty, throwaway Postgres that only lives during this job. The backup is
+      # restored into it to prove it actually opens. Keep the number equal to PG_MAJOR.
+      restoretest:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: restoretest
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - name: Install PostgreSQL client (must match the server version)
         run: |
@@ -27,6 +38,7 @@ jobs:
           sudo apt-get install -y -qq postgresql-common gnupg
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y -qq postgresql-client-$PG_MAJOR
+          echo "/usr/lib/postgresql/$PG_MAJOR/bin" >> "$GITHUB_PATH"
       - name: Dump and encrypt
         env:
           DB_URL: ${{ secrets.SUPABASE_DB_URL }}
@@ -35,21 +47,100 @@ jobs:
           set -euo pipefail
           test -n "$DB_URL" && test -n "$PASS"
           D=$(date -u +%F)
-          PGDUMP=/usr/lib/postgresql/$PG_MAJOR/bin/pg_dump
           mkdir backup
           # your tables
-          $PGDUMP "$DB_URL" -Fc --no-owner --no-privileges -n public -f backup/public.dump
+          pg_dump "$DB_URL" -Fc --no-owner --no-privileges -n public -f backup/public.dump
           # your users (Supabase manages the auth schema, so data only)
-          $PGDUMP "$DB_URL" -Fc --no-owner --no-privileges --data-only \
+          pg_dump "$DB_URL" -Fc --no-owner --no-privileges --data-only \
             -t auth.users -t auth.identities -f backup/auth.dump
+          # the user tables' definitions, including triggers on auth.users
+          # (e.g. "create a profile on signup", which no other file contains)
+          pg_dump "$DB_URL" -Fc --no-owner --no-privileges --schema-only \
+            -t auth.users -t auth.identities -f backup/auth-schema.dump
           ls -la backup
           tar cf - backup | gpg --batch --yes --pinentry-mode loopback \
             --passphrase "$PASS" --symmetric --cipher-algo AES256 -o "backup-$D.tar.gpg"
           echo "D=$D" >> "$GITHUB_ENV"
       - name: Store for 90 days
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-${{ env.D }}
           path: backup-*.tar.gpg
           retention-days: 90
           if-no-files-found: error
+      # Runs after the upload, so a failing test never costs you the backup.
+      # The job turns red if any table comes back with a different row count.
+      - name: Restore test (restore into an empty Postgres and compare row counts)
+        env:
+          T: postgresql://postgres:restoretest@localhost:5432/postgres
+        run: |
+          set -euo pipefail
+          W=$(mktemp -d)
+          q() { psql "$T" -X -v ON_ERROR_STOP=1 -qAt "$@"; }
+          r() { pg_restore --no-owner --no-privileges --exit-on-error -d "$T" "$@"; }
+
+          # 1. Make the empty database look like a fresh Supabase project.
+          q <<'SQL'
+          do $$ begin
+            if not exists (select from pg_roles where rolname = 'anon') then create role anon nologin; end if;
+            if not exists (select from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
+            if not exists (select from pg_roles where rolname = 'service_role') then create role service_role nologin; end if;
+          end $$;
+          create schema auth;
+          create schema extensions;
+          create schema storage;
+          create schema supabase_functions;
+          create extension if not exists pgcrypto with schema extensions;
+          create extension if not exists "uuid-ossp" with schema extensions;
+          create extension if not exists vector with schema extensions;
+          create function auth.uid() returns uuid language sql stable as 'select null::uuid';
+          create function auth.role() returns text language sql stable as 'select null::text';
+          create function auth.email() returns text language sql stable as 'select null::text';
+          create function auth.jwt() returns jsonb language sql stable as 'select null::jsonb';
+          create function supabase_functions.http_request() returns trigger language plpgsql as 'begin return null; end';
+          create publication supabase_realtime;
+          SQL
+
+          # 2. Table definitions first, without keys, indexes or triggers.
+          pg_restore -l backup/public.dump | grep -v ' SCHEMA - public ' > "$W/public.list"
+          r --section=pre-data backup/auth-schema.dump
+          r --section=pre-data -L "$W/public.list" backup/public.dump
+          # 3. Data. Triggers don't exist yet, so "create profile on signup" can't fire twice.
+          r --data-only backup/auth.dump
+          r --section=data backup/public.dump
+          # 4. Keys, foreign keys, indexes, triggers and RLS policies last.
+          r --section=post-data backup/auth-schema.dump
+          r --section=post-data backup/public.dump
+
+          # 5. Compare row counts: what's in the dump vs what's in the restored database.
+          count_dump() {
+            pg_restore --data-only -f - "$1" | awk '
+              /^COPY / { t = $2; n = 0; next }
+              /^\\\.$/ { if (t != "") print t "|" n; t = ""; next }
+              t != "" { n++ }'
+          }
+          { count_dump backup/auth.dump; count_dump backup/public.dump; } | sort > "$W/expected.txt"
+          q -c "select format('select %L || ''|'' || count(*) from %I.%I;', format('%I.%I', schemaname, tablename), schemaname, tablename)
+                from pg_tables where schemaname = 'public' or (schemaname = 'auth' and tablename in ('users','identities'))" \
+            | q | sort > "$W/restored.txt"
+
+          {
+            echo "## Restore test"
+            echo
+            echo "| table | rows in backup | rows after restore |"
+            echo "|---|---|---|"
+            join -t'|' -a1 -a2 -e missing -o 0,1.2,2.2 "$W/expected.txt" "$W/restored.txt" \
+              | awk -F'|' '{ print "| " $1 " | " $2 " | " $3 " |" }'
+            echo
+            echo "RLS tables: $(q -c "select count(*) from pg_tables where schemaname='public' and rowsecurity")," \
+                 "policies: $(q -c "select count(*) from pg_policies where schemaname='public'")," \
+                 "functions: $(q -c "select count(*) from pg_proc where pronamespace='public'::regnamespace")," \
+                 "triggers: $(q -c "select count(*) from pg_trigger t join pg_class c on c.oid=t.tgrelid where not t.tgisinternal and c.relnamespace in ('public'::regnamespace,'auth'::regnamespace)")"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if diff -q "$W/expected.txt" "$W/restored.txt" > /dev/null; then
+            echo "OK: every table restored with the same row count." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "FAILED: row counts differ, see the table above." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

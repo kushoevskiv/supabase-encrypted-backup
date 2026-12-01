@@ -39,14 +39,30 @@ The numbers should match (tables that change a lot, like analytics, can differ b
 ./verify.sh backup/auth.dump
 ```
 
-## 4. Restoring into a new database (if you ever need it)
+## 4. Restoring into a new Supabase project (if you ever need it)
+
+Order matters. Your tables point at `auth.users`, so the users must be there before the foreign keys are created, and triggers must be created after the data or they fire on every restored row.
 
 ```bash
-pg_restore --no-owner --no-privileges -d "<new database url>" backup/public.dump
-pg_restore --no-owner --no-privileges --data-only -d "<new database url>" backup/auth.dump
+DB="<new project's connection string>"
+R="pg_restore --no-owner --no-privileges --exit-on-error -d $DB"
+
+# 1. your table definitions (skip "SCHEMA public", the new project already has it)
+pg_restore -l backup/public.dump | grep -v ' SCHEMA - public ' > public.list
+$R --section=pre-data -L public.list backup/public.dump
+# 2. users, then your data
+$R --data-only backup/auth.dump
+$R --section=data backup/public.dump
+# 3. keys, indexes, triggers and RLS policies
+$R --section=post-data backup/public.dump
+# 4. triggers on auth.users (e.g. "create profile on signup"), if you had any
+pg_restore -l backup/auth-schema.dump | grep ' TRIGGER ' > auth-triggers.list
+$R -L auth-triggers.list backup/auth-schema.dump
 ```
 
-Restore into a fresh project, never over a live database you are not sure about.
+A new Supabase project already has its own `auth.users` table, so only the triggers come from `auth-schema.dump`. Backups made before this file was added don't have it: recreate those triggers by hand.
+
+Restore into a fresh project, never over a live database you are not sure about. The workflow's restore test does the same steps against an empty Postgres every week.
 
 ## 5. Clean up
 
