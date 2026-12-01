@@ -57,6 +57,8 @@ The automatic test proves the backup restores. You should still download and dec
 
 I built this for my own live app and wrote about checking it: [I had a backup for my Supabase app. Then I actually tried to open it.](https://dev.to/kushoevskiv/i-had-a-backup-for-my-supabase-app-then-i-actually-tried-to-open-it-he7)
 
+How the restore test works, and the triggers it showed I'd never backed up: [I added a restore test to my Supabase backups](https://dev.to/kushoevskiv/i-added-a-restore-test-to-my-supabase-backups-it-showed-two-triggers-id-never-backed-up-3nlj)
+
 More on securing Supabase apps: [security audit case study](https://gist.github.com/kushoevskiv/2b903ab2c462d27de8d68fcce764a2b1)
 
 ## License
