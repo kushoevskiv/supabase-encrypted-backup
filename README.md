@@ -79,6 +79,8 @@ A failed or red run already emails you through GitHub. For faster alerts add any
 
 ## Setup
 
+Works with a Supabase project you own (you need its database connection string). **Lovable Cloud projects don't give you one**, so this can't back them up until the app is moved to your own Supabase project.
+
 1. Create a **private** GitHub repository (or use your app's repo if it is private).
 2. Copy [`weekly-backup.yml`](weekly-backup.yml) to `.github/workflows/weekly-backup.yml`.
 3. Add two secrets in Settings -> Secrets and variables -> Actions:
@@ -105,7 +107,7 @@ The automatic test proves the backup restores. You should still download and dec
 
 ## Compared with other tools
 
-- **Supabase's own backups**: daily on paid plans, none on the free plan. Nothing tells you whether your RLS changed.
+- **Supabase's own backups**: daily on paid plans. They stay inside Supabase, and nothing tells you whether your RLS changed.
 - **[ReviveDB](https://revivedb.dev)**: hosted, also restore-tests and compares policies and grants, and backs up Storage and Edge Functions, which this doesn't. Free for one project.
 - **[backupdrill](https://www.npmjs.com/package/backupdrill)**: open-source CLI for backups and restore drills, including Storage.
 - **This repo**: no service to trust with your database URL, and the two checks I haven't seen elsewhere: the week-over-week alert when `anon` gains access, and the logged-out visitor test.
