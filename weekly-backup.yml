@@ -138,6 +138,11 @@ jobs:
           create function auth.jwt() returns jsonb language sql stable as 'select null::jsonb';
           create function supabase_functions.http_request() returns trigger language plpgsql as 'begin return null; end';
           create publication supabase_realtime;
+          -- Supabase's own default privileges: every new table, function and sequence in
+          -- public is granted to anon, authenticated and service_role when it is created.
+          alter default privileges for role postgres in schema public grant all on tables to anon, authenticated, service_role;
+          alter default privileges for role postgres in schema public grant all on functions to anon, authenticated, service_role;
+          alter default privileges for role postgres in schema public grant all on sequences to anon, authenticated, service_role;
           SQL
 
           # 2. Table definitions first, without keys, indexes or triggers.
@@ -150,6 +155,16 @@ jobs:
           # 4. Keys, foreign keys, indexes, triggers, RLS policies and grants last.
           r --section=post-data backup/auth-schema.dump
           rp --section=post-data -L "$W/public.list" backup/public.dump
+          # 4b. Grants. pg_dump writes grants relative to Postgres' built-in defaults, so it never
+          # revokes what Supabase's default privileges hand to anon/authenticated on a new project.
+          # Wipe their grants in public, then replay only the dump's GRANT/REVOKE lines.
+          q <<'SQL'
+          revoke all on all tables in schema public from anon, authenticated;
+          revoke all on all sequences in schema public from anon, authenticated;
+          revoke all on all routines in schema public from anon, authenticated;
+          SQL
+          grep ' ACL ' "$W/public.list" | grep -v ' DEFAULT ACL ' > "$W/acl.list"
+          rp -L "$W/acl.list" backup/public.dump
 
           # 5. Compare row counts: what's in the dump vs what's in the restored database.
           count_dump() {

@@ -56,6 +56,14 @@ $R --data-only backup/auth.dump
 $RP --section=data backup/public.dump
 # 3. keys, indexes, triggers, RLS policies and grants
 $RP --section=post-data -L public.list backup/public.dump
+# 3b. grants: a new Supabase project hands every new table and function to anon and
+#     authenticated, and the dump never revokes that. Wipe their grants, then replay the dump's.
+psql "$DB" -X -v ON_ERROR_STOP=1 -c "
+  revoke all on all tables in schema public from anon, authenticated;
+  revoke all on all sequences in schema public from anon, authenticated;
+  revoke all on all routines in schema public from anon, authenticated;"
+grep ' ACL ' public.list | grep -v ' DEFAULT ACL ' > acl.list
+$RP -L acl.list backup/public.dump
 # 4. triggers on auth.users (e.g. "create profile on signup"), if you had any
 pg_restore -l backup/auth-schema.dump | grep ' TRIGGER ' > auth-triggers.list
 $R -L auth-triggers.list backup/auth-schema.dump
@@ -67,7 +75,7 @@ Then check that the grants came back. Run [`grants.sql`](grants.sql) on the new 
 psql "$DB" -X -qAt -f grants.sql | diff backup/grants.txt - && echo "grants match"
 ```
 
-Without this, a restore can look fine while the new project's default grants have replaced yours: a column grant, a `revoke execute` on a function or a table hidden from `anon` is gone, and nothing fails to tell you. Backups made before `grants.txt` was added were dumped with `--no-privileges`: re-run your grant/revoke migrations after restoring them.
+Without step 3b and this check, a restore can look fine while the new project's default grants have replaced yours: a column grant, a `revoke execute` on a function or a table hidden from `anon` is gone, and nothing fails to tell you. Backups made before `grants.txt` was added were dumped with `--no-privileges`: re-run your grant/revoke migrations after restoring them.
 
 A new Supabase project already has its own `auth.users` table, so only the triggers come from `auth-schema.dump`. Backups made before this file was added don't have it: recreate those triggers by hand.
 

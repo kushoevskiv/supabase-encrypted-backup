@@ -52,7 +52,7 @@ The automatic test proves the backup restores. You should still download and dec
 - **Users are in a different schema.** Dumping only `public` gives you all the data and nobody who can log in.
 - **Encryption.** The dump contains every user's email. Artifacts can be downloaded by anyone with access to the repo.
 - **`if-no-files-found: error`.** If the dump fails, the job goes red instead of quietly uploading nothing.
-- **Grants.** Dumping with `--no-privileges` keeps your RLS policies but drops every grant and revoke. After a restore the new project's defaults apply again, and nothing warns you. The dump keeps them and the restore test compares them with the live database.
+- **Grants.** Dumping with `--no-privileges` keeps your RLS policies but drops every grant and revoke. Even with privileges, pg_dump only writes grants relative to Postgres' built-in defaults, so on a new Supabase project (which grants every new table and function to `anon`) a `revoke execute` or a column-only grant silently comes back open. The restore wipes `anon`/`authenticated` grants and replays the dump's, and the restore test runs against Supabase-style default privileges and compares every grant with the live database.
 - **Restore order.** Restoring `public` before the users fails on foreign keys to `auth.users`, and creating triggers before the data makes them fire on every restored row.
 
 ## Background
