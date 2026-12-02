@@ -404,7 +404,7 @@ jobs:
           r -L "$W/auth-triggers.list" "$B/auth-schema.dump"
           # 5. Cron jobs, realtime tables, storage buckets. Storage policies need the table owner,
           # which postgres is not on Supabase, so here they are only checked for syntax.
-          sed '/^-- storage policies/,$d' "$B/extras.sql" | q
+          sed '/^-- storage policies/,$d' "$B/extras.sql" | q > /dev/null
           sed -n '/^-- storage policies/,$p' "$B/extras.sql" | s
 
           # 6. Compare row counts: what's in the dump vs what's in the restored database.
@@ -453,6 +453,51 @@ jobs:
             { echo "FAILED: privileges/RLS/policies differ (< live, > restored):"; echo '```'; cat "$W/checks.diff"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
             fail=1
           fi
+
+          # 8. What can a visitor read? Become anon (a logged-out visitor with your public key) on
+          # the restored copy and try every table and view. The live database is never touched.
+          s > "$W/visitor.txt" <<'SQL'
+          create function pg_temp.visitor_view() returns table (rel text, visible bigint, total bigint, note text, cols text)
+          language plpgsql as $f$
+          declare t record;
+          begin
+            for t in select c.oid, c.relname, c.relkind from pg_class c
+                      where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p','v','m')
+                        and not exists (select from pg_depend d where d.objid = c.oid and d.deptype = 'e')
+                      order by c.relname loop
+              rel := t.relname; visible := null; note := '';
+              execute format('select count(*) from public.%I', t.relname) into total;
+              begin
+                set local role anon;
+                execute format('select count(*) from public.%I', t.relname) into visible;
+                reset role;
+              exception when insufficient_privilege then
+                note := 'no access';
+              end;
+              reset role;
+              if t.relkind in ('v','m') then note := trim(note || ' view'); end if;
+              select string_agg(a.attname, ', ' order by a.attnum) into cols
+                from pg_attribute a
+               where a.attrelid = t.oid and a.attnum > 0 and not a.attisdropped
+                 and has_column_privilege('anon', t.oid, a.attnum, 'SELECT');
+              return next;
+            end loop;
+          end $f$;
+          select rel || '|' || coalesce(visible::text, '-') || '|' || total || '|' || note || '|' || coalesce(cols, '') from pg_temp.visitor_view();
+          SQL
+          {
+            echo "## What a logged-out visitor can read"
+            echo
+            echo "Tested on the restored copy as \`anon\`, the role your public (anon) key uses."
+            echo
+            echo "| table | rows a visitor can read | total rows | columns a visitor can read |"
+            echo "|---|---|---|---|"
+            awk -F'|' '{
+              readable = ($2 != "-" && $2 + 0 > 0)
+              print "| `" $1 "` | " (readable ? "**" $2 "**" : $2) " | " $3 " | " (readable ? $5 : $4) " |" }' "$W/visitor.txt"
+            echo
+            echo "Check every table in **bold**: is every listed column meant to be public?"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           exit $fail
       - name: Fail on risky security changes
         if: steps.security.outputs.risky == 'true'

@@ -39,6 +39,16 @@ Every run also checks the live database and writes a report on the Summary page:
 - **Security scan**, in the spirit of Supabase's security advisor: tables anon can reach with RLS off, views that expose `auth.users`, views that skip RLS (no `security_invoker`), write policies open to everyone, `security definer` functions without a fixed `search_path`, `security definer` functions anon can call, and public storage buckets.
 - **Changes since the last backup**: every privilege, RLS flag and policy is compared with last week's backup. Risky changes turn the job red: RLS turned off on a table, `anon` gaining access to something that already existed (a `revoke` undone), or a write policy open to everyone. Everything else is listed for review.
 
+- **What a logged-out visitor can read**: on the restored copy (never on your live database) the job becomes `anon`, the role your public key uses, and tries every table and view. You get a table like this, from my own app:
+
+| table | rows a visitor can read | total rows | columns a visitor can read |
+|---|---|---|---|
+| `user_films` | 0 | 562 |  |
+| `profiles` | **6** | 6 | id, username, display_name, avatar_url, ... |
+| `user_stats` | **4** | 5 | user_id, stats, updated_at |
+
+  Existing scanners check that RLS is *on*. This checks what it actually *lets through*.
+
 Useful when an AI tool edits your database for you: a policy that quietly got wider shows up the next Sunday instead of never.
 
 Example from my app:
