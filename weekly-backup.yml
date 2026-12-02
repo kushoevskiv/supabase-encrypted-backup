@@ -7,6 +7,10 @@
 # Every run then decrypts the uploaded file and restores it into an empty Postgres shaped like
 # a Supabase project, as the non-superuser postgres role, with the same commands as RESTORE.md,
 # and compares row counts, privileges, RLS flags and policies with the live database.
+# It also scans the live database for common security mistakes and compares its privileges, RLS
+# and policies with the previous backup: risky changes (RLS turned off, anon gaining access to
+# something that existed, a write policy open to everyone) turn the job red.
+# Optional alerts on Discord, Telegram and healthchecks.io: see the last step.
 #
 # Required secrets (Settings -> Secrets and variables -> Actions):
 #   SUPABASE_DB_URL     Supabase -> Connect -> "Session pooler" connection string (with password)
@@ -22,6 +26,7 @@ on:
   workflow_dispatch:       # run it by hand from the Actions tab
 permissions:
   contents: read
+  actions: read   # to fetch last week's backup and compare security settings
 env:
   PG_MAJOR: '17'
 jobs:
@@ -133,6 +138,58 @@ jobs:
             from pg_policies where schemaname = 'storage' order by tablename, policyname;
           SQL
           echo "checks: $(wc -l < backup/checks.txt) lines, extras: $(grep -cv '^--' backup/extras.sql || true) commands"
+          # Security scan of the live database, in the spirit of Supabase's security advisor.
+          # Reported every week on the run's Summary page; it never turns the job red by itself.
+          psql "$DB_URL" -X -v ON_ERROR_STOP=1 -qAt > backup/scan.txt <<'SQL'
+          select line from (
+          select 1 as o, 'CRITICAL|RLS disabled|' || c.relname || '|anon or authenticated can reach this table and no RLS protects it' as line
+            from pg_class c
+           where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p') and not c.relrowsecurity
+             and not exists (select from pg_depend d where d.objid = c.oid and d.deptype = 'e')
+             and exists (select from (values ('anon'), ('authenticated')) r(role)
+                         cross join (values ('SELECT'),('INSERT'),('UPDATE'),('DELETE')) p(x)
+                         where has_table_privilege(r.role, c.oid, p.x))
+          union all
+          select 1, 'CRITICAL|auth.users exposed|' || v.relname || '|this view reads auth.users and anon or authenticated can select it'
+            from pg_class v
+           where v.relnamespace = 'public'::regnamespace and v.relkind in ('v','m')
+             and exists (select from pg_rewrite rw join pg_depend d on d.objid = rw.oid
+                         where rw.ev_class = v.oid and d.refobjid = 'auth.users'::regclass)
+             and (has_table_privilege('anon', v.oid, 'SELECT') or has_table_privilege('authenticated', v.oid, 'SELECT'))
+          union all
+          select 2, 'WARNING|security definer view|' || v.relname || '|runs with its owner''s rights and skips RLS; use with (security_invoker = true)'
+            from pg_class v
+           where v.relnamespace = 'public'::regnamespace and v.relkind = 'v'
+             and not coalesce(v.reloptions::text[] && array['security_invoker=true','security_invoker=on','security_invoker=1'], false)
+             and (has_table_privilege('anon', v.oid, 'SELECT') or has_table_privilege('authenticated', v.oid, 'SELECT'))
+          union all
+          select 2, 'WARNING|open write policy|' || tablename || '.' || policyname || '|' || cmd || ' allowed to everyone with no condition'
+            from pg_policies
+           where schemaname = 'public' and cmd in ('INSERT','UPDATE','DELETE','ALL')
+             and roles && array['public','anon']::name[]
+             and coalesce(qual, 'true') = 'true' and coalesce(with_check, 'true') = 'true'
+          union all
+          select 2, 'WARNING|security definer without search_path|' || f.oid::regprocedure || '|callable by anon or authenticated; pin it with a set search_path clause'
+            from pg_proc f
+           where f.pronamespace = 'public'::regnamespace and f.prosecdef and f.prorettype <> 'trigger'::regtype
+             and not exists (select from unnest(coalesce(f.proconfig, '{}')) c where c like 'search_path=%')
+             and (has_function_privilege('anon', f.oid, 'EXECUTE') or has_function_privilege('authenticated', f.oid, 'EXECUTE'))
+          union all
+          select 3, 'INFO|security definer callable by anon|' || f.oid::regprocedure || '|runs with its owner''s rights; check it only does what a visitor may do'
+            from pg_proc f
+           where f.pronamespace = 'public'::regnamespace and f.prosecdef and f.prorettype <> 'trigger'::regtype
+             and has_function_privilege('anon', f.oid, 'EXECUTE')
+             and not exists (select from pg_depend d where d.objid = f.oid and d.deptype = 'e')
+          union all
+          select 3, 'INFO|RLS on but no policy|' || c.relname || '|only service_role can use this table (fine if intended)'
+            from pg_class c
+           where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p') and c.relrowsecurity
+             and not exists (select from pg_policy pol where pol.polrelid = c.oid)
+          union all
+          select 3, 'INFO|public bucket|' || id || '|anyone with a file URL can read it'
+            from storage.buckets where public
+          ) x order by o, line;
+          SQL
           ls -la backup
           tar cf - backup | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
             --symmetric --cipher-algo AES256 -o "backup-$D.tar.gpg" 3<<< "$PASS"
@@ -144,6 +201,108 @@ jobs:
           path: backup-*.tar.gpg
           retention-days: 90
           if-no-files-found: error
+      - name: Security report (scan + changes since last week)
+        id: security
+        continue-on-error: true   # a problem here must never skip the restore test
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          echo "risky=false" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Security scan"
+            echo
+            if [ -s backup/scan.txt ]; then
+              echo "| level | check | object | detail |"
+              echo "|---|---|---|---|"
+              awk -F'|' '{ print "| " $1 " | " $2 " | `" $3 "` | " $4 " |" }' backup/scan.txt
+            else
+              echo "No findings."
+            fi
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # Last week's checks.txt lives inside the previous (encrypted) artifact.
+          W=$(mktemp -d)
+          ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq \
+            "[.artifacts[] | select(.name | startswith(\"backup-\")) | select(.expired | not)
+              | select(.workflow_run.id != $GITHUB_RUN_ID)] | sort_by(.created_at) | last | .id // empty")
+          if [ -z "$ID" ]; then
+            echo "No earlier backup to compare with yet." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" > "$W/prev.zip"
+          unzip -q "$W/prev.zip" -d "$W/prev"
+          if ! gpg --batch --pinentry-mode loopback --passphrase-fd 3 -d "$W"/prev/*.tar.gpg 3<<< "$PASS" | tar xf - -C "$W/prev"; then
+            echo "Could not open the previous backup (passphrase changed?), skipping the comparison." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          if [ ! -f "$W/prev/backup/checks.txt" ]; then
+            echo "The previous backup has no checks.txt yet; the comparison starts with the next run." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          python3 - "$W/prev/backup/checks.txt" backup/checks.txt "$W/drift.md" >> "$GITHUB_OUTPUT" <<'PY'
+          import sys
+          prev_path, cur_path, out_path = sys.argv[1:4]
+          prev = set(open(prev_path).read().splitlines())
+          cur = set(open(cur_path).read().splitlines())
+          added, removed = sorted(cur - prev), sorted(prev - cur)
+
+          def objects(lines):
+              # "table|t|anon|SELECT" -> "table|t"; "column|t.c|anon|UPDATE" -> "table|t"; "function|f()|..." -> "function|f()"
+              out = set()
+              for l in lines:
+                  k = l.split('|')
+                  if k[0] in ('table', 'column', 'rls'):
+                      out.add('table|' + k[1].split('.')[0])
+                  elif k[0] in ('function', 'sequence'):
+                      out.add(k[0] + '|' + k[1])
+              return out
+          existed = objects(prev)
+
+          risky, review = [], []
+          for l in added:
+              k = l.split('|')
+              if k[0] == 'rls' and 'enabled=false' in l:
+                  risky.append(f"RLS is OFF on table {k[1]}")
+              elif k[0] in ('table', 'column', 'function', 'sequence') and k[2] == 'anon':
+                  obj = ('table|' + k[1].split('.')[0]) if k[0] in ('table', 'column') else k[0] + '|' + k[1]
+                  if obj in existed:
+                      risky.append(f"anon gained {k[3]} on {k[0]} {k[1]}")
+                  else:
+                      review.append(f"new {k[0]} {k[1]}: anon has {k[3]}")
+              elif k[0] == 'policy':
+                  table, name, perm, cmd, roles = k[1], k[2], k[3], k[4], k[5]
+                  using = l.split('|using=', 1)[1].split('|check=', 1)[0]
+                  check = l.split('|check=', 1)[1]
+                  open_ = using in ('true', '-') and check in ('true', '-')
+                  to_everyone = any(r in roles for r in ('public', 'anon'))
+                  if open_ and to_everyone and cmd in ('INSERT', 'UPDATE', 'DELETE', 'ALL'):
+                      risky.append(f"policy {name} on {table} lets anyone {cmd}")
+                  else:
+                      review.append(f"policy added or changed: {name} on {table} ({cmd} to {roles})")
+              elif k[0] in ('table', 'column', 'function', 'sequence'):
+                  review.append(f"{k[2]} gained {k[3]} on {k[0]} {k[1]}")
+              elif k[0] == 'rls':
+                  review.append(f"table {k[1]}: {k[2]}, {k[3]}")
+          for l in removed:
+              k = l.split('|')
+              if k[0] == 'policy':
+                  if not any(c.startswith(f"policy|{k[1]}|{k[2]}|") for c in cur):
+                      review.append(f"policy removed: {k[2]} on {k[1]}")
+              elif k[0] in ('table', 'column', 'function', 'sequence'):
+                  review.append(f"{k[2]} lost {k[3]} on {k[0]} {k[1]}")
+
+          with open(out_path, 'w') as f:
+              f.write("## Security changes since the last backup\n\n")
+              if not risky and not review:
+                  f.write("No changes in privileges, RLS or policies.\n")
+              for title, items in (("Risky (job turns red)", risky), ("Review", review)):
+                  if items:
+                      f.write(f"**{title}**\n\n" + ''.join(f"- {i}\n" for i in items) + "\n")
+          print("risky=" + ("true" if risky else "false"))
+          print(f"changes={len(risky) + len(review)}")
+          PY
+          tee -a "$GITHUB_STEP_SUMMARY" < "$W/drift.md"
+
       # Runs after the upload, so a failing test never costs you the backup. It restores the
       # ENCRYPTED file (so the passphrase is tested too), as a non-superuser, like a real restore.
       - name: Restore test (decrypt, restore as non-superuser postgres, compare with live)
@@ -295,3 +454,45 @@ jobs:
             fail=1
           fi
           exit $fail
+      - name: Fail on risky security changes
+        if: steps.security.outputs.risky == 'true'
+        run: |
+          echo "::error::Risky security changes since the last backup. See 'Security changes' on the Summary page."
+          exit 1
+      # Optional alerts. Add any of these secrets to turn them on:
+      #   DISCORD_WEBHOOK_URL                      a Discord channel webhook
+      #   TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID    a Telegram bot and your chat id
+      #   HEALTHCHECK_URL                          a healthchecks.io check (period 7 days, grace 1 day):
+      #                                            it emails you if this job stops running at all
+      - name: Alerts
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+          RISKY: ${{ steps.security.outputs.risky }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+        run: |
+          if [ "$RISKY" = "true" ]; then
+            MSG="⚠️ ${GITHUB_REPOSITORY}: risky security changes in the database since the last backup. $RUN_URL"
+          elif [ "$STATUS" != "success" ]; then
+            MSG="❌ ${GITHUB_REPOSITORY}: the backup or its restore test failed. $RUN_URL"
+          else
+            MSG=""
+          fi
+          if [ -n "$MSG" ] && [ -n "$DISCORD_WEBHOOK_URL" ]; then
+            jq -n --arg c "$MSG" '{content: $c}' | curl -fsS -m 15 -H 'Content-Type: application/json' -d @- "$DISCORD_WEBHOOK_URL" \
+              || echo "::warning::Discord alert failed"
+          fi
+          if [ -n "$MSG" ] && [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            curl -fsS -m 15 --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$MSG" \
+              "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" > /dev/null || echo "::warning::Telegram alert failed"
+          fi
+          if [ -n "$HEALTHCHECK_URL" ]; then
+            if [ "$STATUS" = "success" ]; then U="$HEALTHCHECK_URL"; else U="$HEALTHCHECK_URL/fail"; fi
+            curl -fsS -m 15 --retry 3 "$U" > /dev/null || echo "::warning::healthchecks ping failed"
+          fi
+          if [ -z "$MSG" ]; then echo "All good, no alert sent."; else echo "$MSG"; fi
+

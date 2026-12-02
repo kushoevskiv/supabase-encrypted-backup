@@ -32,6 +32,32 @@ If anything doesn't come back, the job turns red. The test runs after the upload
 
 **Not included:** other schemas you created yourself. If an RLS policy calls a helper function in another schema (say `private.is_admin()`), add that schema to the dump with another `-n`, or the restore test fails on that policy. Also not included: Edge Functions and their secrets, Auth settings, and the files in Supabase **Storage** (uploaded images, documents). `pg_dump` only copies the database. If your app stores user files, back those up separately.
 
+## Weekly security report
+
+Every run also checks the live database and writes a report on the Summary page:
+
+- **Security scan**, in the spirit of Supabase's security advisor: tables anon can reach with RLS off, views that expose `auth.users`, views that skip RLS (no `security_invoker`), write policies open to everyone, `security definer` functions without a fixed `search_path`, `security definer` functions anon can call, and public storage buckets.
+- **Changes since the last backup**: every privilege, RLS flag and policy is compared with last week's backup. Risky changes turn the job red: RLS turned off on a table, `anon` gaining access to something that already existed (a `revoke` undone), or a write policy open to everyone. Everything else is listed for review.
+
+Useful when an AI tool edits your database for you: a policy that quietly got wider shows up the next Sunday instead of never.
+
+Example from my app:
+
+| level | check | object | detail |
+|---|---|---|---|
+| INFO | RLS on but no policy | `film_meta` | only service_role can use this table (fine if intended) |
+| INFO | security definer callable by anon | `username_available(text)` | runs with its owner's rights; check it only does what a visitor may do |
+
+No changes in privileges, RLS or policies.
+
+### Alerts (optional)
+
+A failed or red run already emails you through GitHub. For faster alerts add any of these secrets:
+
+- `DISCORD_WEBHOOK_URL`: Discord channel -> Edit Channel -> Integrations -> Webhooks -> New Webhook -> Copy URL
+- `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`: create a bot with @BotFather, send it a message, then read your chat id from `https://api.telegram.org/bot<token>/getUpdates`
+- `HEALTHCHECK_URL`: a free check on [healthchecks.io](https://healthchecks.io) with a 7 day period and 1 day grace. It emails you if the job **stops running at all** (GitHub can disable scheduled workflows), which no failure email can.
+
 ## Setup
 
 1. Create a **private** GitHub repository (or use your app's repo if it is private).
