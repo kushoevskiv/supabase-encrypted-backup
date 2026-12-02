@@ -258,9 +258,17 @@ jobs:
               return out
           existed = objects(prev)
 
+          # A table-wide grant replaced by column grants is a narrowing, not a gain:
+          # "table|t|anon|SELECT" last week, "column|t.c|anon|SELECT" lines this week.
+          table_wide_before = {tuple(l.split('|')[1:4]) for l in prev if l.startswith('table|')}
+          narrowed = {}
+
           risky, review = [], []
           for l in added:
               k = l.split('|')
+              if k[0] == 'column' and (k[1].split('.')[0], k[2], k[3]) in table_wide_before:
+                  narrowed.setdefault((k[1].split('.')[0], k[2], k[3]), []).append(k[1].split('.', 1)[1])
+                  continue
               if k[0] == 'rls' and 'enabled=false' in l:
                   risky.append(f"RLS is OFF on table {k[1]}")
               elif k[0] in ('table', 'column', 'function', 'sequence') and k[2] == 'anon':
@@ -288,8 +296,12 @@ jobs:
               if k[0] == 'policy':
                   if not any(c.startswith(f"policy|{k[1]}|{k[2]}|") for c in cur):
                       review.append(f"policy removed: {k[2]} on {k[1]}")
+              elif k[0] == 'table' and (k[1], k[2], k[3]) in narrowed:
+                  cols = narrowed.pop((k[1], k[2], k[3]))
+                  review.append(f"{k[2]} {k[3]} on table {k[1]} narrowed to {len(cols)} columns: {', '.join(sorted(cols))}")
               elif k[0] in ('table', 'column', 'function', 'sequence'):
                   review.append(f"{k[2]} lost {k[3]} on {k[0]} {k[1]}")
+          # column grants under a table-wide grant that still exists: nothing changed for that role
 
           with open(out_path, 'w') as f:
               f.write("## Security changes since the last backup\n\n")
