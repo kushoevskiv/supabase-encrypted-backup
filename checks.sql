@@ -1,8 +1,8 @@
--- What anon and authenticated can actually do in the public schema:
--- table, column, sequence and function privileges, one line each.
+-- What the database allows, one line per fact: anon/authenticated privileges on every table,
+-- column, sequence and function in public, plus RLS flags and every RLS policy.
 -- Run it on the old and the new database after a restore: the outputs should match.
---   psql "$DB" -X -qAt -f grants.sql > grants.txt
--- (The weekly workflow saves this as backup/grants.txt and compares it in the restore test.)
+--   psql "$DB" -X -qAt -f checks.sql > checks.txt
+-- (The weekly workflow saves this as backup/checks.txt and compares it in the restore test.)
 set search_path = public;
 with r(role) as (values ('anon'), ('authenticated')),
 rel as (select oid, relname, relkind from pg_class
@@ -27,4 +27,12 @@ select 'function|' || f.oid::regprocedure || '|' || r.role || '|EXECUTE'
   from pg_proc f cross join r
  where f.pronamespace = 'public'::regnamespace and has_function_privilege(r.role, f.oid, 'EXECUTE')
    and not exists (select from pg_depend d where d.objid = f.oid and d.deptype = 'e')
+union all
+select 'rls|' || c.relname || '|enabled=' || c.relrowsecurity || '|forced=' || c.relforcerowsecurity
+  from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p')
+union all
+select 'policy|' || tablename || '|' || policyname || '|' || permissive || '|' || cmd || '|' || roles::text
+       || '|using=' || coalesce(regexp_replace(qual, '\s+', ' ', 'g'), '-')
+       || '|check=' || coalesce(regexp_replace(with_check, '\s+', ' ', 'g'), '-')
+  from pg_policies where schemaname = 'public'
 order by 1;

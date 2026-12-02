@@ -1,6 +1,13 @@
 # Weekly encrypted Supabase backup with GitHub Actions, plus an automatic restore test.
 # Copy this file to .github/workflows/weekly-backup.yml in a PRIVATE repository.
 #
+# What it saves: the public schema (tables, data, RLS policies, functions, triggers, grants),
+# your users (auth.users, auth.identities), the triggers on auth.users, and extras.sql
+# (cron jobs, realtime tables, storage buckets and storage policies).
+# Every run then decrypts the uploaded file and restores it into an empty Postgres shaped like
+# a Supabase project, as the non-superuser postgres role, with the same commands as RESTORE.md,
+# and compares row counts, privileges, RLS flags and policies with the live database.
+#
 # Required secrets (Settings -> Secrets and variables -> Actions):
 #   SUPABASE_DB_URL     Supabase -> Connect -> "Session pooler" connection string (with password)
 #   BACKUP_PASSPHRASE   a long random password. Store it somewhere safe: without it the backup can't be opened.
@@ -22,15 +29,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
-      # An empty, throwaway Postgres that only lives during this job. The backup is
-      # restored into it to prove it actually opens. Keep the number equal to PG_MAJOR.
+      # A throwaway Postgres shaped like a Supabase project: the superuser is supabase_admin,
+      # and the restore runs as a non-superuser postgres role, like on a real project.
+      # Keep the number in the image equal to PG_MAJOR.
       restoretest:
         image: pgvector/pgvector:pg17
         env:
+          POSTGRES_USER: supabase_admin
           POSTGRES_PASSWORD: restoretest
+          POSTGRES_DB: postgres
         ports: ['5432:5432']
         options: >-
-          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+          --health-cmd "pg_isready -U supabase_admin" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - name: Install PostgreSQL client (must match the server version)
         run: |
@@ -48,9 +58,7 @@ jobs:
           test -n "$DB_URL" && test -n "$PASS"
           D=$(date -u +%F)
           mkdir backup
-          # your tables, RLS policies, functions and grants
-          # (with privileges: without them a restore brings back Supabase's broad default
-          # grants and silently drops any column grant or "revoke execute" you added)
+          # your tables, data, RLS policies, functions and grants
           pg_dump "$DB_URL" -Fc --no-owner -n public -f backup/public.dump
           # your users (Supabase manages the auth schema, so data only)
           pg_dump "$DB_URL" -Fc --no-owner --no-privileges --data-only \
@@ -59,8 +67,10 @@ jobs:
           # (e.g. "create a profile on signup", which no other file contains)
           pg_dump "$DB_URL" -Fc --no-owner --no-privileges --schema-only \
             -t auth.users -t auth.identities -f backup/auth-schema.dump
-          # what anon/authenticated can actually do right now; the restore test compares against it
-          cat > "$RUNNER_TEMP/grants.sql" <<'SQL'
+
+          # What the live database allows: anon/authenticated privileges, RLS flags and policies.
+          # The restore test compares the restored database against this file.
+          cat > "$RUNNER_TEMP/checks.sql" <<'SQL'
           set search_path = public;
           with r(role) as (values ('anon'), ('authenticated')),
           rel as (select oid, relname, relkind from pg_class
@@ -85,98 +95,170 @@ jobs:
             from pg_proc f cross join r
            where f.pronamespace = 'public'::regnamespace and has_function_privilege(r.role, f.oid, 'EXECUTE')
              and not exists (select from pg_depend d where d.objid = f.oid and d.deptype = 'e')
+          union all
+          select 'rls|' || c.relname || '|enabled=' || c.relrowsecurity || '|forced=' || c.relforcerowsecurity
+            from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p')
+          union all
+          select 'policy|' || tablename || '|' || policyname || '|' || permissive || '|' || cmd || '|' || roles::text
+                 || '|using=' || coalesce(regexp_replace(qual, '\s+', ' ', 'g'), '-')
+                 || '|check=' || coalesce(regexp_replace(with_check, '\s+', ' ', 'g'), '-')
+            from pg_policies where schemaname = 'public'
           order by 1;
           SQL
-          psql "$DB_URL" -X -v ON_ERROR_STOP=1 -qAt -f "$RUNNER_TEMP/grants.sql" > backup/grants.txt
+          psql "$DB_URL" -X -v ON_ERROR_STOP=1 -qAt -f "$RUNNER_TEMP/checks.sql" > backup/checks.txt
+
+          # Things outside public that a restore would silently lose. Re-created by running
+          # extras.sql on the new project (cron commands can hold secrets: it stays encrypted).
+          psql "$DB_URL" -X -v ON_ERROR_STOP=1 -qAt > backup/extras.sql <<'SQL'
+          select '-- cron jobs';
+          select to_regclass('cron.job') is not null as has_cron \gset
+          \if :has_cron
+          select case when jobname is null then format('select cron.schedule(%L, %L);', schedule, command)
+                      else format('select cron.schedule(%L, %L, %L);', jobname, schedule, command) end
+                 || case when not active then format(E'\nupdate cron.job set active = false where jobname = %L;', jobname) else '' end
+            from cron.job order by jobid;
+          \endif
+          select '-- realtime tables';
+          select format('alter publication supabase_realtime add table %I.%I;', schemaname, tablename)
+            from pg_publication_tables where pubname = 'supabase_realtime' order by 1;
+          select '-- storage buckets';
+          select format('insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types) values (%L, %L, %L, %L, %L) on conflict (id) do nothing;',
+                        id, name, public, file_size_limit, allowed_mime_types)
+            from storage.buckets order by id;
+          select '-- storage policies (if "must be owner of table objects": create them in Dashboard -> Storage -> Policies)';
+          select format('create policy %I on %I.%I as %s for %s to %s%s%s;', policyname, schemaname, tablename, permissive, cmd,
+                        (select string_agg(case when x = 'public' then 'public' else quote_ident(x) end, ', ') from unnest(roles::text[]) x),
+                        case when qual is not null then ' using (' || qual || ')' else '' end,
+                        case when with_check is not null then ' with check (' || with_check || ')' else '' end)
+            from pg_policies where schemaname = 'storage' order by tablename, policyname;
+          SQL
+          echo "checks: $(wc -l < backup/checks.txt) lines, extras: $(grep -cv '^--' backup/extras.sql || true) commands"
           ls -la backup
-          tar cf - backup | gpg --batch --yes --pinentry-mode loopback \
-            --passphrase "$PASS" --symmetric --cipher-algo AES256 -o "backup-$D.tar.gpg"
+          tar cf - backup | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
+            --symmetric --cipher-algo AES256 -o "backup-$D.tar.gpg" 3<<< "$PASS"
           echo "D=$D" >> "$GITHUB_ENV"
       - name: Store for 90 days
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: backup-${{ env.D }}
           path: backup-*.tar.gpg
           retention-days: 90
           if-no-files-found: error
-      # Runs after the upload, so a failing test never costs you the backup.
-      # The job turns red if any table comes back with a different row count or different grants.
-      - name: Restore test (restore into an empty Postgres and compare row counts)
+      # Runs after the upload, so a failing test never costs you the backup. It restores the
+      # ENCRYPTED file (so the passphrase is tested too), as a non-superuser, like a real restore.
+      - name: Restore test (decrypt, restore as non-superuser postgres, compare with live)
         env:
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+          S: postgresql://supabase_admin:restoretest@localhost:5432/postgres
           T: postgresql://postgres:restoretest@localhost:5432/postgres
         run: |
           set -euo pipefail
           W=$(mktemp -d)
-          q() { psql "$T" -X -v ON_ERROR_STOP=1 -qAt "$@"; }
+          s() { psql "$S" -X -v ON_ERROR_STOP=1 -qAt "$@"; }   # superuser: setup and checks only
+          q() { psql "$T" -X -v ON_ERROR_STOP=1 -qAt "$@"; }   # postgres: everything a real restore does
           r() { pg_restore --no-owner --no-privileges --exit-on-error -d "$T" "$@"; }
-          # public is restored with its grants, like a real restore
           rp() { pg_restore --no-owner --exit-on-error -d "$T" "$@"; }
 
-          # 1. Make the empty database look like a fresh Supabase project.
-          q <<'SQL'
-          do $$ begin
-            if not exists (select from pg_roles where rolname = 'anon') then create role anon nologin; end if;
-            if not exists (select from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
-            if not exists (select from pg_roles where rolname = 'service_role') then create role service_role nologin; end if;
-            -- other Supabase roles that grants and default privileges can name
-            if not exists (select from pg_roles where rolname = 'supabase_admin') then create role supabase_admin nologin; end if;
-            if not exists (select from pg_roles where rolname = 'authenticator') then create role authenticator nologin; end if;
-            if not exists (select from pg_roles where rolname = 'supabase_auth_admin') then create role supabase_auth_admin nologin; end if;
-            if not exists (select from pg_roles where rolname = 'supabase_storage_admin') then create role supabase_storage_admin nologin; end if;
-            if not exists (select from pg_roles where rolname = 'dashboard_user') then create role dashboard_user nologin; end if;
-          end $$;
-          create schema auth;
-          create schema extensions;
-          create schema storage;
-          create schema supabase_functions;
+          # 0. Open what was uploaded, not the plain copy.
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 -d backup-*.tar.gpg 3<<< "$PASS" | tar xf - -C "$W"
+          B="$W/backup"
+
+          # 1. Shape the empty database like a new Supabase project (as supabase_admin).
+          s <<'SQL'
+          create role postgres login password 'restoretest' nosuperuser createrole createdb replication bypassrls;
+          create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
+          create role authenticator nologin; create role supabase_auth_admin nologin;
+          create role supabase_storage_admin nologin; create role dashboard_user nologin;
+          alter database postgres owner to postgres;   -- so public (pg_database_owner) belongs to postgres
+          create schema extensions authorization postgres;
           create extension if not exists pgcrypto with schema extensions;
           create extension if not exists "uuid-ossp" with schema extensions;
           create extension if not exists vector with schema extensions;
+          grant usage on schema extensions to anon, authenticated, service_role;
+          create schema auth;
           create function auth.uid() returns uuid language sql stable as 'select null::uuid';
           create function auth.role() returns text language sql stable as 'select null::text';
           create function auth.email() returns text language sql stable as 'select null::text';
           create function auth.jwt() returns jsonb language sql stable as 'select null::jsonb';
+          grant usage on schema auth to postgres, anon, authenticated, service_role;
+          grant usage, create on schema auth to supabase_auth_admin;
+          create schema supabase_functions;
           create function supabase_functions.http_request() returns trigger language plpgsql as 'begin return null; end';
+          grant usage on schema supabase_functions to postgres;
+          create schema cron;
+          create table cron.job (jobid bigserial primary key, jobname text unique, schedule text, command text, active boolean default true);
+          create function cron.schedule(job_name text, schedule text, command text) returns bigint language sql security definer
+            as 'insert into cron.job (jobname, schedule, command) values (job_name, schedule, command) returning jobid';
+          create function cron.schedule(schedule text, command text) returns bigint language sql security definer
+            as 'insert into cron.job (schedule, command) values (schedule, command) returning jobid';
+          grant usage on schema cron to postgres; grant select, update on cron.job to postgres;
+          create schema storage;
+          create table storage.buckets (id text primary key, name text not null, owner uuid, public boolean default false,
+            file_size_limit bigint, allowed_mime_types text[], created_at timestamptz default now());
+          create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text references storage.buckets,
+            name text, owner uuid, owner_id text, metadata jsonb, created_at timestamptz default now());
+          alter table storage.objects enable row level security;
+          create function storage.foldername(name text) returns text[] language sql as 'select string_to_array(name, ''/'')';
+          create function storage.filename(name text) returns text language sql as 'select reverse(split_part(reverse(name), ''/'', 1))';
+          create function storage.extension(name text) returns text language sql as 'select reverse(split_part(reverse(name), ''.'', 1))';
+          alter table storage.buckets owner to supabase_storage_admin;
+          alter table storage.objects owner to supabase_storage_admin;
+          grant usage on schema storage to postgres, anon, authenticated, service_role;
+          grant all on storage.buckets, storage.objects to postgres;
           create publication supabase_realtime;
-          -- Supabase's own default privileges: every new table, function and sequence in
-          -- public is granted to anon, authenticated and service_role when it is created.
-          alter default privileges for role postgres in schema public grant all on tables to anon, authenticated, service_role;
-          alter default privileges for role postgres in schema public grant all on functions to anon, authenticated, service_role;
-          alter default privileges for role postgres in schema public grant all on sequences to anon, authenticated, service_role;
+          alter publication supabase_realtime owner to postgres;
+          -- Supabase's own default privileges: every new table, function and sequence in public
+          -- is granted to anon, authenticated and service_role when it is created.
+          alter default privileges for role postgres in schema public grant all on tables to postgres, anon, authenticated, service_role;
+          alter default privileges for role postgres in schema public grant all on functions to postgres, anon, authenticated, service_role;
+          alter default privileges for role postgres in schema public grant all on sequences to postgres, anon, authenticated, service_role;
+          SQL
+          # auth.users and auth.identities already exist on a new project, owned by supabase_auth_admin.
+          pg_restore -l "$B/auth-schema.dump" | grep -v ' TRIGGER ' > "$W/auth-base.list"
+          pg_restore --no-owner --no-privileges --exit-on-error -d "$S" -L "$W/auth-base.list" "$B/auth-schema.dump"
+          s <<'SQL'
+          alter table auth.users owner to supabase_auth_admin;
+          alter table auth.identities owner to supabase_auth_admin;
+          grant select, insert, update, delete, trigger, references on auth.users, auth.identities to postgres;
           SQL
 
-          # 2. Table definitions first, without keys, indexes or triggers.
-          pg_restore -l backup/public.dump | grep -v ' SCHEMA - public ' > "$W/public.list"
-          r --section=pre-data backup/auth-schema.dump
-          rp --section=pre-data -L "$W/public.list" backup/public.dump
-          # 3. Data. Triggers don't exist yet, so "create profile on signup" can't fire twice.
-          r --data-only backup/auth.dump
-          rp --section=data backup/public.dump
-          # 4. Keys, foreign keys, indexes, triggers, RLS policies and grants last.
-          r --section=post-data backup/auth-schema.dump
-          rp --section=post-data -L "$W/public.list" backup/public.dump
-          # 4b. Grants. pg_dump writes grants relative to Postgres' built-in defaults, so it never
-          # revokes what Supabase's default privileges hand to anon/authenticated on a new project.
-          # Wipe their grants in public, then replay only the dump's GRANT/REVOKE lines.
+          # From here on everything runs as postgres, exactly like RESTORE.md on a real project.
+          # 2. Table definitions (skip the schema itself and Supabase-managed default privileges).
+          pg_restore -l "$B/public.dump" | grep -v ' SCHEMA - public ' | grep -v ' DEFAULT ACL ' > "$W/public.list"
+          rp --section=pre-data -L "$W/public.list" "$B/public.dump"
+          # 3. Users, then data. Triggers don't exist yet, so "create profile on signup" can't fire twice.
+          r --data-only "$B/auth.dump"
+          rp --section=data -L "$W/public.list" "$B/public.dump"
+          # 4. Keys, foreign keys, indexes, triggers, RLS policies and grants.
+          rp --section=post-data -L "$W/public.list" "$B/public.dump"
+          # 4b. pg_dump writes grants relative to Postgres' built-in defaults, so it never revokes what
+          # Supabase's default privileges handed to anon/authenticated. Wipe theirs, replay the dump's.
           q <<'SQL'
           revoke all on all tables in schema public from anon, authenticated;
           revoke all on all sequences in schema public from anon, authenticated;
           revoke all on all routines in schema public from anon, authenticated;
           SQL
-          grep ' ACL ' "$W/public.list" | grep -v ' DEFAULT ACL ' > "$W/acl.list"
-          rp -L "$W/acl.list" backup/public.dump
+          grep ' ACL ' "$W/public.list" > "$W/acl.list"
+          rp -L "$W/acl.list" "$B/public.dump"
+          # 4c. Triggers on auth.users (e.g. "create a profile on signup").
+          pg_restore -l "$B/auth-schema.dump" | grep ' TRIGGER ' > "$W/auth-triggers.list" || true
+          r -L "$W/auth-triggers.list" "$B/auth-schema.dump"
+          # 5. Cron jobs, realtime tables, storage buckets. Storage policies need the table owner,
+          # which postgres is not on Supabase, so here they are only checked for syntax.
+          sed '/^-- storage policies/,$d' "$B/extras.sql" | q
+          sed -n '/^-- storage policies/,$p' "$B/extras.sql" | s
 
-          # 5. Compare row counts: what's in the dump vs what's in the restored database.
+          # 6. Compare row counts: what's in the dump vs what's in the restored database.
           count_dump() {
             pg_restore --data-only -f - "$1" | awk '
               /^COPY / { t = $2; n = 0; next }
               /^\\\.$/ { if (t != "") print t "|" n; t = ""; next }
               t != "" { n++ }'
           }
-          { count_dump backup/auth.dump; count_dump backup/public.dump; } | sort > "$W/expected.txt"
-          q -c "select format('select %L || ''|'' || count(*) from %I.%I;', format('%I.%I', schemaname, tablename), schemaname, tablename)
+          { count_dump "$B/auth.dump"; count_dump "$B/public.dump"; } | sort > "$W/expected.txt"
+          s -c "select format('select %L || ''|'' || count(*) from %I.%I;', format('%I.%I', schemaname, tablename), schemaname, tablename)
                 from pg_tables where schemaname = 'public' or (schemaname = 'auth' and tablename in ('users','identities'))" \
-            | q | sort > "$W/restored.txt"
+            | s | sort > "$W/restored.txt"
 
           {
             echo "## Restore test"
@@ -186,10 +268,14 @@ jobs:
             join -t'|' -a1 -a2 -e missing -o 0,1.2,2.2 "$W/expected.txt" "$W/restored.txt" \
               | awk -F'|' '{ print "| " $1 " | " $2 " | " $3 " |" }'
             echo
-            echo "RLS tables: $(q -c "select count(*) from pg_tables where schemaname='public' and rowsecurity")," \
-                 "policies: $(q -c "select count(*) from pg_policies where schemaname='public'")," \
-                 "functions: $(q -c "select count(*) from pg_proc where pronamespace='public'::regnamespace")," \
-                 "triggers: $(q -c "select count(*) from pg_trigger t join pg_class c on c.oid=t.tgrelid where not t.tgisinternal and c.relnamespace in ('public'::regnamespace,'auth'::regnamespace)")"
+            echo "RLS tables: $(s -c "select count(*) from pg_tables where schemaname='public' and rowsecurity")," \
+                 "policies: $(s -c "select count(*) from pg_policies where schemaname='public'")," \
+                 "functions: $(s -c "select count(*) from pg_proc where pronamespace='public'::regnamespace")," \
+                 "triggers: $(s -c "select count(*) from pg_trigger t join pg_class c on c.oid=t.tgrelid where not t.tgisinternal and c.relnamespace in ('public'::regnamespace,'auth'::regnamespace)")," \
+                 "cron jobs: $(s -c "select count(*) from cron.job")," \
+                 "realtime tables: $(s -c "select count(*) from pg_publication_tables where pubname='supabase_realtime'")," \
+                 "buckets: $(s -c "select count(*) from storage.buckets")," \
+                 "storage policies: $(s -c "select count(*) from pg_policies where schemaname='storage'")"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
           fail=0
@@ -200,12 +286,12 @@ jobs:
             fail=1
           fi
 
-          # 6. Compare what anon/authenticated can do: live database vs restored database.
-          q -f "$RUNNER_TEMP/grants.sql" > "$W/grants-restored.txt"
-          if diff backup/grants.txt "$W/grants-restored.txt" > "$W/grants.diff"; then
-            echo "OK: anon/authenticated privileges match the live database ($(wc -l < backup/grants.txt) rows)." | tee -a "$GITHUB_STEP_SUMMARY"
+          # 7. Compare privileges, RLS flags and policies: live database vs restored database.
+          s -f "$RUNNER_TEMP/checks.sql" > "$W/checks-restored.txt"
+          if diff "$B/checks.txt" "$W/checks-restored.txt" > "$W/checks.diff"; then
+            echo "OK: privileges, RLS and policies match the live database ($(wc -l < "$B/checks.txt") rows)." | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            { echo "FAILED: privileges differ (< live, > restored):"; echo '```'; cat "$W/grants.diff"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+            { echo "FAILED: privileges/RLS/policies differ (< live, > restored):"; echo '```'; cat "$W/checks.diff"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
             fail=1
           fi
           exit $fail
