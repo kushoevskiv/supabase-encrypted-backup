@@ -46,19 +46,28 @@ Order matters. Your tables point at `auth.users`, so the users must be there bef
 ```bash
 DB="<new project's connection string>"
 R="pg_restore --no-owner --no-privileges --exit-on-error -d $DB"
+RP="pg_restore --no-owner --exit-on-error -d $DB"   # public keeps its grants
 
 # 1. your table definitions (skip "SCHEMA public", the new project already has it)
 pg_restore -l backup/public.dump | grep -v ' SCHEMA - public ' > public.list
-$R --section=pre-data -L public.list backup/public.dump
+$RP --section=pre-data -L public.list backup/public.dump
 # 2. users, then your data
 $R --data-only backup/auth.dump
-$R --section=data backup/public.dump
-# 3. keys, indexes, triggers and RLS policies
-$R --section=post-data backup/public.dump
+$RP --section=data backup/public.dump
+# 3. keys, indexes, triggers, RLS policies and grants
+$RP --section=post-data -L public.list backup/public.dump
 # 4. triggers on auth.users (e.g. "create profile on signup"), if you had any
 pg_restore -l backup/auth-schema.dump | grep ' TRIGGER ' > auth-triggers.list
 $R -L auth-triggers.list backup/auth-schema.dump
 ```
+
+Then check that the grants came back. Run [`grants.sql`](grants.sql) on the new database and compare it with the copy saved in the backup:
+
+```bash
+psql "$DB" -X -qAt -f grants.sql | diff backup/grants.txt - && echo "grants match"
+```
+
+Without this, a restore can look fine while the new project's default grants have replaced yours: a column grant, a `revoke execute` on a function or a table hidden from `anon` is gone, and nothing fails to tell you. Backups made before `grants.txt` was added were dumped with `--no-privileges`: re-run your grant/revoke migrations after restoring them.
 
 A new Supabase project already has its own `auth.users` table, so only the triggers come from `auth-schema.dump`. Backups made before this file was added don't have it: recreate those triggers by hand.
 

@@ -6,7 +6,7 @@ Useful if you are on the Supabase free plan, or if you built your app with Lovab
 
 ## What it backs up
 
-- All your tables (`public` schema): data, RLS policies, functions, triggers
+- All your tables (`public` schema): data, RLS policies, functions, triggers, and grants (who can read, write or call what)
 - Your users (`auth.users`, `auth.identities`), so people can still log in after a restore
 - The triggers on `auth.users` (like "create a profile on signup"). They live in the `auth` schema, so a plain `public` dump misses them and new signups silently stop working after a restore.
 
@@ -14,7 +14,7 @@ The result is encrypted with AES256 and kept for 90 days as a GitHub Actions art
 
 ## Restore test on every run
 
-After the backup is uploaded, the job restores it into a throwaway Postgres container and compares the row count of every table with the backup. The result shows up on the run's Summary page. This is a real run from my own app ([tastebox](https://www.tastebox.com.tr)); yours will list your own tables:
+After the backup is uploaded, the job restores it into a throwaway Postgres container and compares the row count of every table with the backup. It also checks that `anon` and `authenticated` can do exactly what they could on the live database. The result shows up on the run's Summary page. This is a real run from my own app ([tastebox](https://www.tastebox.com.tr)); yours will list your own tables:
 
 | table | rows in backup | rows after restore |
 |---|---|---|
@@ -24,11 +24,12 @@ After the backup is uploaded, the job restores it into a throwaway Postgres cont
 | ... | | |
 
 RLS tables: 16, policies: 23, functions: 10, triggers: 5<br>
-OK: every table restored with the same row count.
+OK: every table restored with the same row count.<br>
+OK: anon/authenticated privileges match the live database (254 rows).
 
 If anything doesn't come back, the job turns red. The test runs after the upload, so a failing test never costs you the backup itself. The restore follows the order that avoids the usual traps: table definitions first, then users, then your data, and keys, triggers and policies last, so a signup trigger can't fire during the restore and create duplicate rows.
 
-**Not included:** files in Supabase **Storage** (uploaded images, documents). `pg_dump` only copies the database. If your app stores user files, back those up separately.
+**Not included:** schemas other than `public` and the two auth tables. If an RLS policy calls a helper function in another schema (say `private.is_admin()`), add that schema to the dump with another `-n`, or the restore test fails on that policy. Also not included: files in Supabase **Storage** (uploaded images, documents). `pg_dump` only copies the database. If your app stores user files, back those up separately.
 
 ## Setup
 
@@ -51,6 +52,7 @@ The automatic test proves the backup restores. You should still download and dec
 - **Users are in a different schema.** Dumping only `public` gives you all the data and nobody who can log in.
 - **Encryption.** The dump contains every user's email. Artifacts can be downloaded by anyone with access to the repo.
 - **`if-no-files-found: error`.** If the dump fails, the job goes red instead of quietly uploading nothing.
+- **Grants.** Dumping with `--no-privileges` keeps your RLS policies but drops every grant and revoke. After a restore the new project's defaults apply again, and nothing warns you. The dump keeps them and the restore test compares them with the live database.
 - **Restore order.** Restoring `public` before the users fails on foreign keys to `auth.users`, and creating triggers before the data makes them fire on every restored row.
 
 ## Background

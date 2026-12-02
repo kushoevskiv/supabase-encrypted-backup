@@ -48,8 +48,10 @@ jobs:
           test -n "$DB_URL" && test -n "$PASS"
           D=$(date -u +%F)
           mkdir backup
-          # your tables
-          pg_dump "$DB_URL" -Fc --no-owner --no-privileges -n public -f backup/public.dump
+          # your tables, RLS policies, functions and grants
+          # (with privileges: without them a restore brings back Supabase's broad default
+          # grants and silently drops any column grant or "revoke execute" you added)
+          pg_dump "$DB_URL" -Fc --no-owner -n public -f backup/public.dump
           # your users (Supabase manages the auth schema, so data only)
           pg_dump "$DB_URL" -Fc --no-owner --no-privileges --data-only \
             -t auth.users -t auth.identities -f backup/auth.dump
@@ -57,6 +59,35 @@ jobs:
           # (e.g. "create a profile on signup", which no other file contains)
           pg_dump "$DB_URL" -Fc --no-owner --no-privileges --schema-only \
             -t auth.users -t auth.identities -f backup/auth-schema.dump
+          # what anon/authenticated can actually do right now; the restore test compares against it
+          cat > "$RUNNER_TEMP/grants.sql" <<'SQL'
+          set search_path = public;
+          with r(role) as (values ('anon'), ('authenticated')),
+          rel as (select oid, relname, relkind from pg_class
+                  where relnamespace = 'public'::regnamespace and relkind in ('r','p','v','m','f','S')
+                    and not exists (select from pg_depend d where d.objid = pg_class.oid and d.deptype = 'e'))
+          select 'table|' || rel.relname || '|' || r.role || '|' || p.priv
+            from rel cross join r
+            cross join (values ('SELECT'),('INSERT'),('UPDATE'),('DELETE'),('TRUNCATE'),('REFERENCES'),('TRIGGER')) p(priv)
+           where rel.relkind <> 'S' and has_table_privilege(r.role, rel.oid, p.priv)
+          union all
+          select 'column|' || rel.relname || '.' || a.attname || '|' || r.role || '|' || p.priv
+            from rel join pg_attribute a on a.attrelid = rel.oid and a.attnum > 0 and not a.attisdropped
+            cross join r cross join (values ('SELECT'),('INSERT'),('UPDATE'),('REFERENCES')) p(priv)
+           where rel.relkind <> 'S' and has_column_privilege(r.role, rel.oid, a.attnum, p.priv)
+             and not has_table_privilege(r.role, rel.oid, p.priv)
+          union all
+          select 'sequence|' || rel.relname || '|' || r.role || '|' || p.priv
+            from rel cross join r cross join (values ('USAGE'),('SELECT'),('UPDATE')) p(priv)
+           where rel.relkind = 'S' and has_sequence_privilege(r.role, rel.oid, p.priv)
+          union all
+          select 'function|' || f.oid::regprocedure || '|' || r.role || '|EXECUTE'
+            from pg_proc f cross join r
+           where f.pronamespace = 'public'::regnamespace and has_function_privilege(r.role, f.oid, 'EXECUTE')
+             and not exists (select from pg_depend d where d.objid = f.oid and d.deptype = 'e')
+          order by 1;
+          SQL
+          psql "$DB_URL" -X -v ON_ERROR_STOP=1 -qAt -f "$RUNNER_TEMP/grants.sql" > backup/grants.txt
           ls -la backup
           tar cf - backup | gpg --batch --yes --pinentry-mode loopback \
             --passphrase "$PASS" --symmetric --cipher-algo AES256 -o "backup-$D.tar.gpg"
@@ -69,7 +100,7 @@ jobs:
           retention-days: 90
           if-no-files-found: error
       # Runs after the upload, so a failing test never costs you the backup.
-      # The job turns red if any table comes back with a different row count.
+      # The job turns red if any table comes back with a different row count or different grants.
       - name: Restore test (restore into an empty Postgres and compare row counts)
         env:
           T: postgresql://postgres:restoretest@localhost:5432/postgres
@@ -78,6 +109,8 @@ jobs:
           W=$(mktemp -d)
           q() { psql "$T" -X -v ON_ERROR_STOP=1 -qAt "$@"; }
           r() { pg_restore --no-owner --no-privileges --exit-on-error -d "$T" "$@"; }
+          # public is restored with its grants, like a real restore
+          rp() { pg_restore --no-owner --exit-on-error -d "$T" "$@"; }
 
           # 1. Make the empty database look like a fresh Supabase project.
           q <<'SQL'
@@ -85,6 +118,12 @@ jobs:
             if not exists (select from pg_roles where rolname = 'anon') then create role anon nologin; end if;
             if not exists (select from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
             if not exists (select from pg_roles where rolname = 'service_role') then create role service_role nologin; end if;
+            -- other Supabase roles that grants and default privileges can name
+            if not exists (select from pg_roles where rolname = 'supabase_admin') then create role supabase_admin nologin; end if;
+            if not exists (select from pg_roles where rolname = 'authenticator') then create role authenticator nologin; end if;
+            if not exists (select from pg_roles where rolname = 'supabase_auth_admin') then create role supabase_auth_admin nologin; end if;
+            if not exists (select from pg_roles where rolname = 'supabase_storage_admin') then create role supabase_storage_admin nologin; end if;
+            if not exists (select from pg_roles where rolname = 'dashboard_user') then create role dashboard_user nologin; end if;
           end $$;
           create schema auth;
           create schema extensions;
@@ -104,13 +143,13 @@ jobs:
           # 2. Table definitions first, without keys, indexes or triggers.
           pg_restore -l backup/public.dump | grep -v ' SCHEMA - public ' > "$W/public.list"
           r --section=pre-data backup/auth-schema.dump
-          r --section=pre-data -L "$W/public.list" backup/public.dump
+          rp --section=pre-data -L "$W/public.list" backup/public.dump
           # 3. Data. Triggers don't exist yet, so "create profile on signup" can't fire twice.
           r --data-only backup/auth.dump
-          r --section=data backup/public.dump
-          # 4. Keys, foreign keys, indexes, triggers and RLS policies last.
+          rp --section=data backup/public.dump
+          # 4. Keys, foreign keys, indexes, triggers, RLS policies and grants last.
           r --section=post-data backup/auth-schema.dump
-          r --section=post-data backup/public.dump
+          rp --section=post-data -L "$W/public.list" backup/public.dump
 
           # 5. Compare row counts: what's in the dump vs what's in the restored database.
           count_dump() {
@@ -138,9 +177,20 @@ jobs:
                  "triggers: $(q -c "select count(*) from pg_trigger t join pg_class c on c.oid=t.tgrelid where not t.tgisinternal and c.relnamespace in ('public'::regnamespace,'auth'::regnamespace)")"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+          fail=0
           if diff -q "$W/expected.txt" "$W/restored.txt" > /dev/null; then
             echo "OK: every table restored with the same row count." | tee -a "$GITHUB_STEP_SUMMARY"
           else
             echo "FAILED: row counts differ, see the table above." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 1
+            fail=1
           fi
+
+          # 6. Compare what anon/authenticated can do: live database vs restored database.
+          q -f "$RUNNER_TEMP/grants.sql" > "$W/grants-restored.txt"
+          if diff backup/grants.txt "$W/grants-restored.txt" > "$W/grants.diff"; then
+            echo "OK: anon/authenticated privileges match the live database ($(wc -l < backup/grants.txt) rows)." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            { echo "FAILED: privileges differ (< live, > restored):"; echo '```'; cat "$W/grants.diff"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+            fail=1
+          fi
+          exit $fail
