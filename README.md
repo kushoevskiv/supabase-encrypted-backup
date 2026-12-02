@@ -1,8 +1,14 @@
 # Supabase encrypted backup (GitHub Actions)
 
-A weekly, encrypted backup of your Supabase database that **you** control, and every run **restores it into an empty Postgres to prove it actually opens**. Free, runs on GitHub Actions, about 15 minutes to set up.
+A weekly, encrypted backup of your Supabase database that **you** control. Every run:
 
-Useful if you are on the Supabase free plan, or if you built your app with Lovable, Bolt, Cursor or similar and have never thought about backups.
+- **restores it into an empty Postgres** shaped like Supabase, to prove it actually opens
+- **compares your RLS policies and grants with last week's** and turns red if `anon` gained access to something
+- **logs in as a logged-out visitor on the restored copy** and shows what they can actually read, table by table and column by column
+
+Free, one workflow file in your own repo, about 15 minutes to set up. Your database URL never leaves GitHub.
+
+Useful if you are on the Supabase free plan, or if you built your app with Lovable, Bolt, Cursor or similar and an AI tool edits your database for you.
 
 ## What it backs up
 
@@ -26,7 +32,7 @@ After the backup is uploaded, the job decrypts it (so the passphrase is tested t
 
 RLS tables: 16, policies: 23, functions: 10, triggers: 5, cron jobs: 3, realtime tables: 0, buckets: 0, storage policies: 0<br>
 OK: every table restored with the same row count.<br>
-OK: privileges, RLS and policies match the live database (293 rows).
+OK: privileges, RLS and policies match the live database (315 rows).
 
 If anything doesn't come back, the job turns red. The test runs after the upload, so a failing test never costs you the backup itself. The restore follows the order that avoids the usual traps: table definitions first, then users, then your data, and keys, triggers and policies last, so a signup trigger can't fire during the restore and create duplicate rows.
 
@@ -34,12 +40,17 @@ If anything doesn't come back, the job turns red. The test runs after the upload
 
 ## Weekly security report
 
-Every run also checks the live database and writes a report on the Summary page:
+Every run also writes a security report on the Summary page. All examples below are from my own app.
 
-- **Security scan**, in the spirit of Supabase's security advisor: tables anon can reach with RLS off, views that expose `auth.users`, views that skip RLS (no `security_invoker`), write policies open to everyone, `security definer` functions without a fixed `search_path`, `security definer` functions anon can call, and public storage buckets.
-- **Changes since the last backup**: every privilege, RLS flag and policy is compared with last week's backup. Risky changes turn the job red: RLS turned off on a table, `anon` gaining access to something that already existed (a `revoke` undone), or a write policy open to everyone. Everything else is listed for review.
+### Changes since the last backup
 
-- **What a logged-out visitor can read**: on the restored copy (never on your live database) the job becomes `anon`, the role your public key uses, and tries every table and view. You get a table like this, from my own app:
+Every privilege, RLS flag and policy is compared with last week's backup. Risky changes turn the job red: RLS turned off on a table, `anon` gaining access to something that already existed (a `revoke` undone), or a write policy open to everyone. Everything else is listed for review, and a table-wide grant narrowed to a few columns is reported as narrowed, not as new access.
+
+Useful when an AI tool edits your database for you: a policy that quietly got wider shows up the next Sunday instead of never.
+
+### What a logged-out visitor can read
+
+On the restored copy (never on your live database) the job becomes `anon`, the role your public key uses, and tries to read every table and view:
 
 | table | rows a visitor can read | total rows | columns a visitor can read |
 |---|---|---|---|
@@ -47,18 +58,16 @@ Every run also checks the live database and writes a report on the Summary page:
 | `profiles` | **6** | 6 | id, username, display_name, avatar_url, ... |
 | `user_stats` | **4** | 5 | user_id, stats, updated_at |
 
-  Existing scanners check that RLS is *on*. This checks what it actually *lets through*.
+Existing scanners check that RLS is *on*. This checks what it actually *lets through*. The first time I ran it, it showed that private profiles in my app still exposed two columns to anyone with the public key. RLS was on and every scanner was happy; the grant was simply too wide.
 
-Useful when an AI tool edits your database for you: a policy that quietly got wider shows up the next Sunday instead of never.
+### Security scan
 
-Example from my app:
+In the spirit of Supabase's security advisor: tables anon can reach with RLS off, views that expose `auth.users`, views that skip RLS (no `security_invoker`), write policies open to everyone, `security definer` functions without a fixed `search_path`, `security definer` functions anon can call, and public storage buckets.
 
 | level | check | object | detail |
 |---|---|---|---|
 | INFO | RLS on but no policy | `film_meta` | only service_role can use this table (fine if intended) |
 | INFO | security definer callable by anon | `username_available(text)` | runs with its owner's rights; check it only does what a visitor may do |
-
-No changes in privileges, RLS or policies.
 
 ### Alerts (optional)
 
@@ -93,6 +102,15 @@ The automatic test proves the backup restores. You should still download and dec
 - **Testing as a superuser proves nothing.** On Supabase you restore as `postgres`, which is not a superuser. A test that restores as a superuser passes even when the real restore fails: the dump's default privileges for `supabase_admin` stop a real restore with "permission denied to change default privileges". The restore test runs as a non-superuser `postgres`, so it hits the same walls you would.
 - **Test what you stored.** The test decrypts the uploaded file instead of reusing the plain copy, so a wrong passphrase or a broken archive turns the job red.
 - **Restore order.** Restoring `public` before the users fails on foreign keys to `auth.users`, and creating triggers before the data makes them fire on every restored row.
+
+## Compared with other tools
+
+- **Supabase's own backups**: daily on paid plans, none on the free plan. Nothing tells you whether your RLS changed.
+- **[ReviveDB](https://revivedb.dev)**: hosted, also restore-tests and compares policies and grants, and backs up Storage and Edge Functions, which this doesn't. Free for one project.
+- **[backupdrill](https://www.npmjs.com/package/backupdrill)**: open-source CLI for backups and restore drills, including Storage.
+- **This repo**: no service to trust with your database URL, and the two checks I haven't seen elsewhere: the week-over-week alert when `anon` gains access, and the logged-out visitor test.
+
+If you need Storage files backed up, use one of the others, or both.
 
 ## Background
 
