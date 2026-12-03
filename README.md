@@ -150,7 +150,9 @@ If you have gigabytes in Storage, use one of the others for the files, or both.
 
 ## Background
 
-I built this for my own live app and wrote about checking it: [I had a backup for my Supabase app. Then I actually tried to open it.](https://dev.to/kushoevskiv/i-had-a-backup-for-my-supabase-app-then-i-actually-tried-to-open-it-he7)
+I built this for my own live app with a lot of help from Claude (AI): most of the SQL and shell was written in that back-and-forth. Every check above was run against my own app's real database before it went in here, and the change alert, the cross-user test and the Storage check were also tested on purpose with a broken copy, to see them turn red.
+
+I wrote about checking it: [I had a backup for my Supabase app. Then I actually tried to open it.](https://dev.to/kushoevskiv/i-had-a-backup-for-my-supabase-app-then-i-actually-tried-to-open-it-he7)
 
 How the restore test works, and the triggers it showed I'd never backed up: [I added a restore test to my Supabase backups](https://dev.to/kushoevskiv/i-added-a-restore-test-to-my-supabase-backups-it-showed-two-triggers-id-never-backed-up-3nlj)
 
