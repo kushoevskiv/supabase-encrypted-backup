@@ -17,6 +17,7 @@ Useful if you are on the Supabase free plan, or if you built your app with Lovab
 - Your users (`auth.users`, `auth.identities`), so people can still log in after a restore
 - The triggers on `auth.users` (like "create a profile on signup"). They live in the `auth` schema, so a plain `public` dump misses them and new signups silently stop working after a restore.
 - `extras.sql`: your cron jobs (pg_cron), which tables are on realtime, and your storage buckets and storage policies. These live outside `public`, so a `public` dump silently drops them.
+- Optional: the **files** in Storage, as a separate encrypted artifact (see [Storage files](#storage-files-optional) below).
 
 The result is encrypted with AES256 and kept for 90 days as a GitHub Actions artifact.
 
@@ -37,7 +38,25 @@ OK: privileges, RLS and policies match the live database (315 rows).
 
 If anything doesn't come back, the job turns red. The test runs after the upload, so a failing test never costs you the backup itself. The restore follows the order that avoids the usual traps: table definitions first, then users, then your data, and keys, triggers and policies last, so a signup trigger can't fire during the restore and create duplicate rows.
 
-**Not included:** other schemas you created yourself. If an RLS policy calls a helper function in another schema (say `private.is_admin()`), add that schema to the dump with another `-n`, or the restore test fails on that policy. Also not included: Edge Functions and their secrets, Auth settings, and the files in Supabase **Storage** (uploaded images, documents). `pg_dump` only copies the database. If your app stores user files, back those up separately.
+**Not included:** other schemas you created yourself. If an RLS policy calls a helper function in another schema (say `private.is_admin()`), add that schema to the dump with another `-n`, or the restore test fails on that policy. Also not included: Edge Functions and their secrets, and Auth settings. Storage files only if you turn that on (below).
+
+## Storage files (optional)
+
+`pg_dump` only copies the database: the list of uploaded files is in `storage.objects`, the files themselves are not. Add four secrets and the job copies them too:
+
+| secret | where |
+|---|---|
+| `STORAGE_S3_ENDPOINT`, `STORAGE_S3_REGION` | Supabase -> Storage -> S3 Configuration |
+| `STORAGE_S3_KEY_ID`, `STORAGE_S3_SECRET` | same page, "New access key". These keys bypass RLS: treat them like `service_role`. |
+
+Every file is downloaded with rclone and checked against `storage.objects` on the live database: the same files, the same sizes. Then it is encrypted with your `BACKUP_PASSPHRASE`, decrypted again and every file checked by SHA-256, and kept as a separate artifact (`storage-<date>`) for 30 days. A file the database lists but Storage no longer has turns the job red:
+
+```
+FAILED: the downloaded files differ from storage.objects (< live database, > downloaded):
+< avatars|ghost/missing.png
+```
+
+Limits: a free private repo has 500 MB of artifact space in total, and the free Supabase plan 5 GB of egress a month. So above 200 MB the job doesn't copy and tells you why; change it with the repository variables `STORAGE_MAX_MB` and `STORAGE_RETENTION_DAYS`. For bigger buckets, copy Storage to your own S3/R2/B2 bucket instead, or use one of the tools below.
 
 ## Weekly security report
 
@@ -122,12 +141,12 @@ The automatic test proves the backup restores. You should still download and dec
 ## Compared with other tools
 
 - **Supabase's own backups**: daily on paid plans. They stay inside Supabase, and nothing tells you whether your RLS changed.
-- **[ReviveDB](https://revivedb.dev)**: hosted, also restore-tests and compares policies and grants, and backs up Storage and Edge Functions, which this doesn't. Free for one project.
+- **[ReviveDB](https://revivedb.dev)**: hosted, also restore-tests and compares policies and grants, and backs up Storage and Edge Functions (this one has no Edge Functions, and Storage only up to a few hundred MB). Free for one project.
 - **[backupdrill](https://www.npmjs.com/package/backupdrill)**: open-source CLI for backups and restore drills, including Storage.
 - **[rlsgrid](https://github.com/matte97p/rlsgrid)**: tests cross-user access with synthetic data and a config file; more thorough if you want to describe your access rules. The cross-user test here needs no setup and uses the real rows of the restored copy.
 - **This repo**: no service to trust with your database URL, and the two checks I haven't seen elsewhere: the week-over-week alert when `anon` gains access, and the logged-out visitor test.
 
-If you need Storage files backed up, use one of the others, or both.
+If you have gigabytes in Storage, use one of the others for the files, or both.
 
 ## Background
 

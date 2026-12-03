@@ -88,7 +88,24 @@ A new Supabase project already has its own `auth.users` table, so only the trigg
 
 Restore into a fresh project, never over a live database you are not sure about.
 
-**Not in the backup:** files in Storage (only the bucket settings and policies are), Edge Functions and their secrets, Auth settings (providers, redirect URLs, email templates), active sessions (everyone signs in again) and MFA factors (users set up MFA again). Note them down separately.
+### Storage files
+
+If the job copied Storage, download the `storage-<date>` artifact too, then:
+
+```bash
+gpg -d storage-*.tar.gpg | tar xf -
+(cd storage && sha256sum --quiet -c SHA256SUMS && echo "all files intact")
+```
+
+`storage/<bucket>/` holds each bucket's files with their original paths. To put them back, create the buckets on the new project (`extras.sql` above does), make S3 access keys there and copy each folder with rclone, using the same settings as the workflow (`list_version = 2`, `force_path_style = true`):
+
+```bash
+rclone copy storage/avatars sb:avatars
+```
+
+Files uploaded this way get a new `owner` (none). Policies that check the folder name (`(storage.foldername(name))[1] = auth.uid()::text`) keep working; policies that check `owner = auth.uid()` don't match these files until you set `owner` again. Note: I tested the download, the comparison and the archive, not yet this upload into a fresh project.
+
+**Not in the backup:** Storage files unless you turned that on, Edge Functions and their secrets, Auth settings (providers, redirect URLs, email templates), active sessions (everyone signs in again) and MFA factors (users set up MFA again). Note them down separately.
 
 ## 5. Clean up
 

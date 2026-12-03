@@ -4,6 +4,7 @@
 # What it saves: the public schema (tables, data, RLS policies, functions, triggers, grants),
 # your users (auth.users, auth.identities), the triggers on auth.users, and extras.sql
 # (cron jobs, realtime tables, storage buckets and storage policies).
+# Optional: the files in Storage, as a separate encrypted artifact (see "Storage files" below).
 # Every run then decrypts the uploaded file and restores it into an empty Postgres shaped like
 # a Supabase project, as the non-superuser postgres role, with the same commands as RESTORE.md,
 # and compares row counts, privileges, RLS flags and policies with the live database.
@@ -645,6 +646,123 @@ jobs:
             echo "OK: no signed-in user can change or delete another user's rows." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           exit $fail
+
+      # Optional: the files in Storage. The database backup only has the list of files
+      # (storage.objects), not the files themselves. To turn this on, create S3 access keys in
+      # Supabase -> Storage -> S3 Configuration (they bypass RLS: keep them as secret as service_role)
+      # and add these secrets:
+      #   STORAGE_S3_ENDPOINT   the "Endpoint" shown there, https://<project-ref>.storage.supabase.co/storage/v1/s3
+      #   STORAGE_S3_REGION     the "Region" shown there, e.g. eu-central-1
+      #   STORAGE_S3_KEY_ID and STORAGE_S3_SECRET
+      # Every file is downloaded, checked against storage.objects on the live database (same files,
+      # same sizes), encrypted with BACKUP_PASSPHRASE, decrypted again and checked by SHA-256.
+      # A free private repo has 500 MB of artifact space in total, and the free Supabase plan 5 GB of
+      # egress a month, so by default it stops above 200 MB (variable STORAGE_MAX_MB) and keeps each
+      # copy for 30 days (variable STORAGE_RETENTION_DAYS).
+      - name: Storage files (optional)
+        id: storage
+        if: always()
+        env:
+          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+          ENDPOINT: ${{ secrets.STORAGE_S3_ENDPOINT }}
+          REGION: ${{ secrets.STORAGE_S3_REGION }}
+          KEY_ID: ${{ secrets.STORAGE_S3_KEY_ID }}
+          SECRET: ${{ secrets.STORAGE_S3_SECRET }}
+          MAX_MB: ${{ vars.STORAGE_MAX_MB || '200' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEY_ID" ] || [ -z "$SECRET" ] || [ -z "$ENDPOINT" ]; then
+            echo "Storage backup is off (no STORAGE_S3_* secrets)."
+            exit 0
+          fi
+          # Values pasted from the dashboard often carry a trailing tab or newline.
+          trim() { printf '%s' "$1" | tr -d '[:space:]'; }
+          ENDPOINT=$(trim "$ENDPOINT"); REGION=$(trim "$REGION"); KEY_ID=$(trim "$KEY_ID"); SECRET=$(trim "$SECRET")
+          D=$(date -u +%F)
+          W=$(mktemp -d)
+          sudo apt-get install -y -qq rclone > /dev/null
+          export RCLONE_CONFIG_SB_TYPE=s3 RCLONE_CONFIG_SB_PROVIDER=Other RCLONE_CONFIG_SB_ENDPOINT="$ENDPOINT" \
+                 RCLONE_CONFIG_SB_REGION="${REGION:-us-east-1}" RCLONE_CONFIG_SB_ACCESS_KEY_ID="$KEY_ID" \
+                 RCLONE_CONFIG_SB_SECRET_ACCESS_KEY="$SECRET" RCLONE_CONFIG_SB_FORCE_PATH_STYLE=true \
+                 RCLONE_CONFIG_SB_LIST_VERSION=2 RCLONE_CONFIG_SB_NO_CHECK_BUCKET=true RCLONE_CONFIG=/dev/null
+
+          # 1. What the live database says is there: bucket|name|size (size -1 if unknown).
+          psql "$DB_URL" -X -v ON_ERROR_STOP=1 -qAt -F'|' -c \
+            "select bucket_id, name, coalesce((metadata->>'size')::bigint, -1) from storage.objects order by 1, 2" \
+            | LC_ALL=C sort > "$W/live.txt"
+          files=$(wc -l < "$W/live.txt")
+          total=$(awk -F'|' '$3 > 0 { s += $3 } END { print s + 0 }' "$W/live.txt")
+          mb=$(( (total + 1048575) / 1048576 ))
+          {
+            echo "## Storage files"
+            echo
+            if [ "$files" -eq 0 ]; then
+              echo "No files in Storage."
+            elif [ "$mb" -gt "$MAX_MB" ]; then
+              echo "Not copied: $files files, about $mb MB, more than STORAGE_MAX_MB ($MAX_MB MB)."
+              echo "Raise it if your artifact space and Supabase egress allow, or copy Storage to your own bucket instead."
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$files" -eq 0 ]; then exit 0; fi
+          if [ "$mb" -gt "$MAX_MB" ]; then echo "::warning::Storage not copied: about $mb MB > STORAGE_MAX_MB"; exit 0; fi
+
+          # 2. Download every bucket.
+          mkdir -p "$W/storage"
+          cut -d'|' -f1 "$W/live.txt" | uniq | while read -r b; do
+            rclone copy "sb:$b" "$W/storage/$b" --transfers 8 --retries 3 --stats 0
+          done
+
+          # 3. Same files, same sizes as the live database says?
+          (cd "$W/storage" && find . -type f -printf '%P|%s\n') | sed 's#/#|#' | LC_ALL=C sort > "$W/got.txt"
+          fail=0
+          if ! diff <(cut -d'|' -f1,2 "$W/live.txt") <(cut -d'|' -f1,2 "$W/got.txt") > "$W/names.diff"; then
+            { echo "FAILED: the downloaded files differ from storage.objects (< live database, > downloaded):"
+              echo '```'; head -50 "$W/names.diff"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+            fail=1
+          fi
+          sizes=$(join -t'|' -j1 \
+                    <(awk -F'|' '$3 >= 0 { print $1 "/" $2 "|" $3 }' "$W/live.txt" | LC_ALL=C sort) \
+                    <(awk -F'|' '{ print $1 "/" $2 "|" $3 }' "$W/got.txt" | LC_ALL=C sort) \
+                  | awk -F'|' '$2 != $3' || true)
+          if [ -n "$sizes" ]; then
+            { echo "FAILED: sizes differ (file, live size, downloaded size):"; echo '```'; echo "$sizes" | head -50; echo '```'; } \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            fail=1
+          fi
+
+          # 4. Checksums, encrypt, then open the encrypted file again and check every file.
+          (cd "$W/storage" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$W/SHA256SUMS"
+          mv "$W/SHA256SUMS" "$W/storage/SHA256SUMS"
+          tar cf - -C "$W" storage | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
+            --symmetric --cipher-algo AES256 -o "storage-$D.tar.gpg" 3<<< "$PASS"
+          mkdir "$W/check"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 -d "storage-$D.tar.gpg" 3<<< "$PASS" | tar xf - -C "$W/check"
+          if (cd "$W/check/storage" && sha256sum --quiet -c SHA256SUMS); then
+            verified=yes
+          else
+            echo "FAILED: a file in the encrypted archive doesn't match its checksum." | tee -a "$GITHUB_STEP_SUMMARY"
+            verified=no; fail=1
+          fi
+
+          {
+            echo "| bucket | files | size |"
+            echo "|---|---|---|"
+            awk -F'|' '{ n[$1]++; s[$1] += $3 } END { for (b in n) printf "| `%s` | %d | %.2f MB |\n", b, n[b], s[b] / 1048576 }' "$W/got.txt" | sort
+            echo
+            echo "Encrypted archive: $(du -h "storage-$D.tar.gpg" | cut -f1). Decrypted again and checked by SHA-256: $verified."
+            if [ "$fail" -eq 0 ]; then echo "OK: $(wc -l < "$W/got.txt") files, the same files and sizes as storage.objects on the live database."; fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "archive=storage-$D" >> "$GITHUB_OUTPUT"
+          exit $fail
+      - name: Store Storage files
+        if: always() && steps.storage.outputs.archive != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.storage.outputs.archive }}
+          path: storage-*.tar.gpg
+          retention-days: ${{ vars.STORAGE_RETENTION_DAYS || 30 }}
+          if-no-files-found: error
       - name: Fail on risky security changes
         if: steps.security.outputs.risky == 'true'
         run: |
