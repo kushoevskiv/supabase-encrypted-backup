@@ -5,6 +5,7 @@ A weekly, encrypted backup of your Supabase database that **you** control. Every
 - **restores it into an empty Postgres** shaped like Supabase, to prove it actually opens
 - **compares your RLS policies and grants with last week's** and turns red if `anon` gained access to something
 - **logs in as a logged-out visitor on the restored copy** and shows what they can actually read, table by table and column by column
+- **signs in as one user and tries another user's rows** on the restored copy, and turns red if it can change or delete them
 
 Free, one workflow file in your own repo, about 15 minutes to set up. Your database URL never leaves GitHub.
 
@@ -60,6 +61,19 @@ On the restored copy (never on your live database) the job becomes `anon`, the r
 
 Existing scanners check that RLS is *on*. This checks what it actually *lets through*. The first time I ran it, it showed that private profiles in my app still exposed two columns to anyone with the public key. RLS was on and every scanner was happy; the grant was simply too wide.
 
+### Can one user touch another user's rows?
+
+Also on the restored copy, inside a transaction that is rolled back. For every table with an owner column (a foreign key to `auth.users`, a foreign key to a table keyed by it such as `profiles`, or a column named `user_id`, `owner_id` and so on), B is the user with the most rows there and A is another user. The job signs in as A the way PostgREST does (role `authenticated` plus A's JWT claims, with Supabase's real `auth.uid()`) and tries to read, update and delete B's rows:
+
+| table | owner column | A reads own rows | B's rows | A can read | A can update | A can delete |
+|---|---|---|---|---|---|---|
+| `user_films` | user_id | 135 of 135 | 148 | 0 | 0 | 0 |
+| `profiles` | id | 1 of 1 | 1 | **1** | 0 | 0 |
+
+Reading can be intended (public profiles are). Updating or deleting another user's rows almost never is, so that turns the job red. "A reads own rows" is the proof the sign-in works: zeros mean nothing if A can't see its own rows either. To check the check, I added the classic mistake `for all to authenticated using (auth.role() = 'authenticated')` to `user_films` on the test copy: the job went red with A able to read, update and delete all 148 of B's rows.
+
+It needs at least two users in the backup, and it only finds tables that have an owner column.
+
 ### Security scan
 
 In the spirit of Supabase's security advisor: tables anon can reach with RLS off, views that expose `auth.users`, views that skip RLS (no `security_invoker`), write policies open to everyone, `security definer` functions without a fixed `search_path`, `security definer` functions anon can call, and public storage buckets.
@@ -110,6 +124,7 @@ The automatic test proves the backup restores. You should still download and dec
 - **Supabase's own backups**: daily on paid plans. They stay inside Supabase, and nothing tells you whether your RLS changed.
 - **[ReviveDB](https://revivedb.dev)**: hosted, also restore-tests and compares policies and grants, and backs up Storage and Edge Functions, which this doesn't. Free for one project.
 - **[backupdrill](https://www.npmjs.com/package/backupdrill)**: open-source CLI for backups and restore drills, including Storage.
+- **[rlsgrid](https://github.com/matte97p/rlsgrid)**: tests cross-user access with synthetic data and a config file; more thorough if you want to describe your access rules. The cross-user test here needs no setup and uses the real rows of the restored copy.
 - **This repo**: no service to trust with your database URL, and the two checks I haven't seen elsewhere: the week-over-week alert when `anon` gains access, and the logged-out visitor test.
 
 If you need Storage files backed up, use one of the others, or both.

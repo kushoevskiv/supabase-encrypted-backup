@@ -510,6 +510,140 @@ jobs:
             echo
             echo "Check every table in **bold**: is every listed column meant to be public?"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # 9. Can one signed-in user touch another user's rows? For every table with an owner
+          # column, take B = the user with the most rows there and A = another user, become A
+          # (role authenticated + A's JWT claims, like PostgREST does) and try to read, update and
+          # delete B's rows. Everything runs inside a transaction that is rolled back.
+          s > "$W/cross.txt" <<'SQL'
+          begin;
+          -- Supabase's real definitions (the restore uses stubs that always return null).
+          create or replace function auth.uid() returns uuid language sql stable as $f$
+            select coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''),
+                            (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'))::uuid $f$;
+          create or replace function auth.role() returns text language sql stable as $f$
+            select coalesce(nullif(current_setting('request.jwt.claim.role', true), ''),
+                            (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'))::text $f$;
+          create or replace function auth.email() returns text language sql stable as $f$
+            select coalesce(nullif(current_setting('request.jwt.claim.email', true), ''),
+                            (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'email'))::text $f$;
+          create or replace function auth.jwt() returns jsonb language sql stable as $f$
+            select coalesce(nullif(current_setting('request.jwt.claim', true), ''),
+                            nullif(current_setting('request.jwt.claims', true), ''))::jsonb $f$;
+
+          -- Which column says who owns a row? Strongest signal first:
+          -- 1 foreign key to auth.users, 2 foreign key to a table keyed by auth.users (profiles), 3 column name.
+          create function pg_temp.owner_columns() returns table (rel oid, col name, sig text) language sql as $f$
+            with fk as (
+              select c.conrelid, c.conkey[1] as attnum, c.confrelid, c.confkey[1] as fattnum
+                from pg_constraint c where c.contype = 'f' and cardinality(c.conkey) = 1
+            ), cand as (
+              select f.conrelid as rel, f.attnum, 'foreign key to auth.users' as sig, 1 as prio
+                from fk f where f.confrelid = 'auth.users'::regclass
+              union all
+              select f.conrelid, f.attnum, 'foreign key to ' || f.confrelid::regclass::text, 2
+                from fk f join fk u on u.conrelid = f.confrelid and u.attnum = f.fattnum and u.confrelid = 'auth.users'::regclass
+              union all
+              select a.attrelid, a.attnum, 'column name', 3
+                from pg_attribute a
+               where a.attname in ('user_id','owner_id','owner','profile_id','author_id','created_by','account_id')
+                 and a.attnum > 0 and not a.attisdropped
+            )
+            select distinct on (c.oid) c.oid, a.attname, cand.sig
+              from cand join pg_class c on c.oid = cand.rel
+              join pg_attribute a on a.attrelid = c.oid and a.attnum = cand.attnum
+             where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p')
+               and not exists (select from pg_depend d where d.objid = c.oid and d.deptype = 'e')
+             order by c.oid, cand.prio
+          $f$;
+
+          create function pg_temp.cross_user() returns table (tbl text, col text, sig text, b_rows bigint,
+            a_read bigint, a_update bigint, a_delete bigint, note text, a_rows bigint, a_own bigint) language plpgsql as $f$
+          declare r record; b text; a uuid; claims text; n bigint;
+          begin
+            for r in select o.rel, o.col, o.sig from pg_temp.owner_columns() o order by o.rel::regclass::text loop
+              tbl := r.rel::regclass::text; col := r.col; sig := r.sig; note := '';
+              a_read := null; a_update := null; a_delete := null; a_rows := 0; a_own := null; claims := null;
+              execute format('select %1$I::text from %2$s where %1$I is not null group by 1 order by count(*) desc limit 1', r.col, tbl) into b;
+              continue when b is null;
+              execute format('select count(*) from %s where %I::text = $1', tbl, r.col) into b_rows using b;
+              -- A: the user with the second most rows here (so A's own rows prove the sign-in works), else any other user.
+              execute format('select %1$I::text from %2$s where %1$I is not null and %1$I::text <> $1 group by 1 order by count(*) desc limit 1', r.col, tbl)
+                into a using b;
+              if a is null then select u.id into a from auth.users u where u.id::text <> b order by u.created_at limit 1; end if;
+              if a is not null then
+                execute format('select count(*) from %s where %I::text = $1', tbl, r.col) into a_rows using a::text;
+                select json_build_object('sub', u.id, 'role', 'authenticated', 'aud', 'authenticated', 'email', u.email,
+                         'app_metadata', u.raw_app_meta_data, 'user_metadata', u.raw_user_meta_data, 'is_anonymous', false)::text
+                  into claims from auth.users u where u.id = a;
+              end if;
+              if claims is null then note := 'needs a second user'; return next; continue; end if;
+              begin
+                perform set_config('request.jwt.claims', claims, true);
+                set local role authenticated;
+                begin
+                  execute format('select count(*) from %s where %I::text = $1', tbl, r.col) into a_read using b;
+                  execute format('select count(*) from %s where %I::text = $1', tbl, r.col) into a_own using a::text;
+                exception when insufficient_privilege then a_read := 0; note := 'no read grant';
+                end;
+                begin
+                  execute format('update %1$s set %2$I = %2$I where %2$I::text = $1', tbl, r.col) using b;
+                  get diagnostics n = row_count; a_update := n;
+                  raise exception using errcode = 'RBK01';
+                exception when sqlstate 'RBK01' then null;
+                          when insufficient_privilege then a_update := 0;
+                          when others then a_update := 0; note := concat_ws('; ', nullif(note, ''), 'update: ' || sqlerrm);
+                end;
+                begin
+                  execute format('delete from %s where %I::text = $1', tbl, r.col) using b;
+                  get diagnostics n = row_count; a_delete := n;
+                  raise exception using errcode = 'RBK01';
+                exception when sqlstate 'RBK01' then null;
+                          when insufficient_privilege then a_delete := 0;
+                          when others then a_delete := 0; note := concat_ws('; ', nullif(note, ''), 'delete: ' || sqlerrm);
+                end;
+                reset role;
+              exception when others then
+                note := concat_ws('; ', nullif(note, ''), sqlerrm);
+              end;
+              reset role;
+              return next;
+            end loop;
+          end $f$;
+
+          select concat_ws('|', tbl, col, sig, b_rows, coalesce(a_read::text, '-'), coalesce(a_update::text, '-'),
+                           coalesce(a_delete::text, '-'), replace(note, '|', '/'), a_rows, coalesce(a_own::text, '-')) from pg_temp.cross_user();
+          rollback;
+          SQL
+          {
+            echo "## Can one user touch another user's rows?"
+            echo
+            echo "Tested on the restored copy, inside a transaction that is rolled back: signed in as user A"
+            echo "(role \`authenticated\` with A's JWT claims), trying the rows of user B, the user with the most rows in that table."
+            echo
+            echo "| table | owner column | A reads own rows | B's rows | A can read | A can update | A can delete | note |"
+            echo "|---|---|---|---|---|---|---|---|"
+            # first file: tables a logged-out visitor can read (step 8); second: this test
+            awk -F'|' '
+              function mark(v) { return (v != "-" && v + 0 > 0) ? "**" v "**" : v }
+              FNR == NR { if ($2 != "-" && $2 + 0 > 0) vis[$1] = 1; next }
+              NF >= 7 {
+                note = $8
+                if ($5 + 0 > 0 && ($1 in vis)) note = note (note != "" ? "; " : "") "visitors can read these too"
+                own = ($9 + 0 > 0) ? $10 " of " $9 : "A has none"
+                print "| `" $1 "` | " $2 " | " own " | " $4 " | " mark($5) " | " mark($6) " | " mark($7) " | " note " |"
+              }' "$W/visitor.txt" "$W/cross.txt"
+            echo
+            echo "Reading another user's rows can be intended (public profiles). Updating or deleting them almost never is:"
+            echo "every **bold** number in the update and delete columns needs a look. \"A reads own rows\" shows the sign-in"
+            echo "really works: if A can't read even its own rows there, the zeros in that row prove nothing."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if awk -F'|' 'NF >= 7 && ($6 + 0 > 0 || $7 + 0 > 0) { found = 1 } END { exit !found }' "$W/cross.txt"; then
+            echo "FAILED: a signed-in user can change or delete another user's rows, see the table above." | tee -a "$GITHUB_STEP_SUMMARY"
+            fail=1
+          else
+            echo "OK: no signed-in user can change or delete another user's rows." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           exit $fail
       - name: Fail on risky security changes
         if: steps.security.outputs.risky == 'true'
