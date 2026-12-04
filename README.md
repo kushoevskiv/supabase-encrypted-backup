@@ -158,6 +158,8 @@ How the restore test works, and the triggers it showed I'd never backed up: [I a
 
 More on securing Supabase apps: [security audit case study](https://gist.github.com/kushoevskiv/2b903ab2c462d27de8d68fcce764a2b1)
 
+If you'd rather have someone else do it: I check Lovable and Bolt apps before they move to their own Supabase (migration plan, RLS check, written report): [Upwork project](https://www.upwork.com/services/product/development-it-a-migration-plan-and-security-check-for-your-lovable-or-bolt-app-2128690955568483021)
+
 ## License
 
 MIT
