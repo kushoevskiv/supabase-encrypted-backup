@@ -9,7 +9,7 @@ A weekly, encrypted backup of your Supabase database that **you** control. Every
 
 Free, one workflow file in your own repo, about 15 minutes to set up. Your database URL never leaves GitHub.
 
-Useful if you are on the Supabase free plan, or if you built your app with Lovable, Bolt, Cursor or similar and an AI tool edits your database for you.
+Useful if you are on the Supabase free plan, or if you built your app with Lovable (on your own Supabase project; Lovable Cloud is not supported), Bolt, Cursor or similar and an AI tool edits your database for you.
 
 ## What it backs up
 
@@ -78,7 +78,7 @@ On the restored copy (never on your live database) the job becomes `anon`, the r
 | `profiles` | **6** | 6 | id, username, display_name, avatar_url, ... |
 | `user_stats` | **4** | 5 | user_id, stats, updated_at |
 
-Existing scanners check that RLS is *on*. This checks what it actually *lets through*. The first time I ran it, it showed that private profiles in my app still exposed two columns to anyone with the public key. RLS was on and every scanner was happy; the grant was simply too wide.
+Most scanners check that RLS is *on*. This checks what it actually *lets through*. The first time I ran it, it showed that private profiles in my app still exposed two columns to anyone with the public key. RLS was on and every scanner was happy; the grant was simply too wide.
 
 ### Can one user touch another user's rows?
 
@@ -141,7 +141,7 @@ The automatic test proves the backup restores. You should still download and dec
 ## Compared with other tools
 
 - **Supabase's own backups**: daily on paid plans. They stay inside Supabase, and nothing tells you whether your RLS changed.
-- **[ReviveDB](https://revivedb.dev)**: hosted, also restore-tests and compares policies and grants, and backs up Storage and Edge Functions (this one has no Edge Functions, and Storage only up to a few hundred MB). Free for one project.
+- **[ReviveDB](https://revivedb.dev)**: hosted, also restore-tests, and backs up Storage and Edge Functions (this one has no Edge Functions, and Storage only up to a few hundred MB). Free for one project.
 - **[backupdrill](https://www.npmjs.com/package/backupdrill)**: open-source CLI for backups and restore drills, including Storage.
 - **[rlsgrid](https://github.com/matte97p/rlsgrid)**: tests cross-user access with synthetic data and a config file; more thorough if you want to describe your access rules. The cross-user test here needs no setup and uses the real rows of the restored copy.
 - **This repo**: no service to trust with your database URL, and the two checks I haven't seen elsewhere: the week-over-week alert when `anon` gains access, and the logged-out visitor test.
