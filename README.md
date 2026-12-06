@@ -1,5 +1,7 @@
 # Supabase encrypted backup (GitHub Actions)
 
+[![license](https://img.shields.io/github/license/kushoevskiv/supabase-encrypted-backup)](LICENSE) ![Supabase](https://img.shields.io/badge/Supabase-Postgres-3ECF8E) ![GitHub Actions](https://img.shields.io/badge/runs%20on-GitHub%20Actions-2088FF)
+
 A weekly, encrypted backup of your Supabase database that **you** control. Every run:
 
 - **restores it into an empty Postgres** shaped like Supabase, to prove it actually opens
